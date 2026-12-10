@@ -20,6 +20,7 @@ Miscellaneous → Other → Dark Carnival. Later versions can be installed from 
 | `tools/build.py` | assemble the bundle (`--check`: fail when it is out of date) |
 | `tools/test/` | runs the bundle in a Lua 5.3 VM against a mocked Umbrella API (`npm install` once, then `node run.js`) |
 | `tools/release.py` | cut a release from `CHANGELOG.md` |
+| `server/` | run log receiver for the home network (`receiver.py` + systemd unit + `install.sh`) |
 
 ## Releasing
 

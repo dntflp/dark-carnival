@@ -1,0 +1,45 @@
+[Unit]
+Description=Dark Carnival run log receiver (home network only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dcruns
+Group=dcruns
+ExecStart=/usr/bin/python3 /opt/dcruns/receiver.py
+Environment=DCRUNS_DIR=/var/lib/dcruns
+Environment=DCRUNS_PORT=8797
+Environment=DCRUNS_ALLOW=192.168.1.0/24,192.168.2.0/24,127.0.0.1/32
+Environment=DCRUNS_RATE_PER_HOUR=30
+Environment=DCRUNS_QUOTA_BYTES=2147483648
+# /var/lib/dcruns, owned by dcruns; the only place it may write
+StateDirectory=dcruns
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=3
+
+# hardening: an unprivileged process that can only write its state directory
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=64M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
