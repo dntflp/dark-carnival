@@ -139,7 +139,8 @@ def report(runs):
     # --- stages (stage_end)
     ends = [e for r in runs for e in r["events"] if e["t"] == "stage_end"]
     if ends:
-        by = defaultdict(lambda: {"n": 0, "s": [], "deaths": 0, "think": 0, "tasks": Counter(), "hurt": Counter()})
+        by = defaultdict(lambda: {"n": 0, "s": [], "deaths": 0, "think": 0, "tasks": Counter(), "hurt": Counter(),
+                                  "slow": Counter(), "lives": []})
         for e in ends:
             d = by[str(e.get("enc") or "?")]
             d["n"] += 1
@@ -151,14 +152,39 @@ def report(runs):
                 d["tasks"][k] += v
             for h in e.get("hurt") or []:
                 d["hurt"][h.get("src", "?")] += h.get("dmg", 0)
+            parts = {k: v for k, v in (e.get("tick_ms") or {}).items() if k != "total"}
+            if parts:
+                k = max(parts, key=parts.get)
+                d["slow"]["%s %.0fms" % (k, parts[k])] += 1
+                d["think"] = max(d["think"], (e.get("tick_ms") or {}).get("total", 0))
+            lv = e.get("lives") or {}
+            if lv.get("hearts"):
+                d["lives"].append("%d/%d" % (lv["hearts"] - lv.get("spent", 0), lv["hearts"]))
         rows = []
         for enc, d in sorted(by.items(), key=lambda kv: -kv[1]["deaths"]):
             total = sum(d["tasks"].values()) or 1
             share = ", ".join("%s %d%%" % (k, round(100 * v / total)) for k, v in d["tasks"].most_common(3))
             rows.append((enc, d["n"], "%.0f" % (sum(d["s"]) / len(d["s"])) if d["s"] else "-", d["deaths"], share,
-                         ", ".join(k for k, _ in d["hurt"].most_common(2)), "%.0f" % d["think"]))
+                         ", ".join(k for k, _ in d["hurt"].most_common(2)), "%.0f" % d["think"],
+                         ", ".join(k for k, _ in d["slow"].most_common(1)), " ".join(d["lives"][-3:])))
         out += ["## Stages", "", table(rows, ["stage", "times", "avg s", "deaths", "time spent on", "hurt most by",
-                                             "slowest tick ms"]), ""]
+                                             "slowest tick ms", "slowest part", "lives at end"]), ""]
+
+    # --- stars from the round summary screen
+    sums = [e for r in runs for e in r["events"] if e["t"] == "round_summary"]
+    if sums:
+        rowstat = defaultdict(lambda: {"n": 0, "earned": 0, "stars": 0, "texts": Counter()})
+        for e in sums:
+            for row in e.get("rows") or []:
+                d = rowstat[row.get("row", "?")]
+                d["n"] += 1
+                d["earned"] += row.get("earned", 0)
+                d["stars"] += row.get("stars", 0)
+                for t in row.get("texts") or []:
+                    d["texts"][t] += 1
+        out += ["## Round summary (stars)", "",
+                table([(k, d["n"], "%d/%d" % (d["earned"], d["stars"]), "; ".join(t for t, _ in d["texts"].most_common(3)))
+                       for k, d in sorted(rowstat.items())], ["row", "rounds", "stars earned", "texts"]), ""]
 
     # --- stage exit
     gates = Counter(e.get("why", "?") for r in runs for e in r["events"] if e["t"] == "gate")

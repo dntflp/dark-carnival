@@ -7755,11 +7755,13 @@ function gate.stage_turn()
 			if it then items[#items + 1] = Ability.GetName(it) end
 		end
 		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
+		local prof = {}
+		for k, v in pairs(st.prof) do prof[k] = math.floor(v * 10 + 0.5) / 10 end
 		RUNLOG.event("stage_end", {enc = st.enc ~= "" and st.enc or run.encounter, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
 			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
-			hurt = RUNLOG.take_hurt(8)})
+			hurt = RUNLOG.take_hurt(8), tick_ms = prof, lives = gate.read_lives()})
 	end
-	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0}
+	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0, prof = {}}
 end
 
 -- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
@@ -7849,7 +7851,8 @@ function gate.probe(why)
 			mods[#mods + 1] = {name = mn, stacks = ok_s and stacks or nil}
 		end
 	end
-	local data = {panels = panels, fields = fields, mods = mods}
+	local data = {panels = panels, fields = fields, mods = mods,
+		deep = {lives = gate.dump(hud_panel("LivesHearts"), 40), topstars = gate.dump(hud_panel("TopBarLevelWonStars"), 40)}}
 	local sig = RUNLOG.encode(data)
 	if sig == run.probe_sig then
 		RUNLOG.event("probe_hud", {why = why, same = true})
@@ -7858,6 +7861,77 @@ function gate.probe(why)
 	run.probe_sig = sig
 	data.why, data.visited = why, visited
 	RUNLOG.event("probe_hud", data)
+end
+
+-- Every panel under `root` (depth first, at most `max`): depth, id, classes, text, visible.
+-- The probe only keeps panels whose names match; this shows a widget's whole structure.
+function gate.dump(root, max)
+	local out = {}
+	local function walk(p, depth)
+		if not p or #out >= max or depth > 12 then return end
+		local ok_id, id = pcall(p.GetID, p)
+		local ok_c, cls = pcall(p.GetClassList, p)
+		local ok_t, text = pcall(p.GetText, p)
+		local ok_v, vis = pcall(p.IsVisible, p)
+		out[#out + 1] = {d = depth, id = ok_id and id ~= "" and id or nil,
+			cls = ok_c and type(cls) == "table" and RUNLOG.clip(table.concat(cls, " "), 80) or nil,
+			text = ok_t and type(text) == "string" and text ~= "" and RUNLOG.clip(text, 40) or nil, vis = ok_v and vis or nil}
+		local ok_n, n = pcall(p.GetChildCount, p)
+		for i = 0, (ok_n and type(n) == "number" and n or 0) - 1 do
+			local ok_ch, ch = pcall(p.GetChild, p, i)
+			if ok_ch and ch then walk(ch, depth + 1) end
+		end
+	end
+	walk(root, 0)
+	return out
+end
+
+-- The lives row under the hero portraits: hearts in it, and how many look spent (a class that says
+-- empty/lost/used). A first reading: the run log shows whether these classes are the right ones.
+function gate.read_lives()
+	local row = hud_panel("LivesHearts")
+	if not row then return nil end
+	local hearts, spent = 0, 0
+	for _, n in ipairs(gate.dump(row, 40)) do
+		local cls = (n.cls or ""):lower()
+		if n.d > 0 and (cls:find("lifeheart", 1, true) or cls:find("livesicon", 1, true)) then
+			hearts = hearts + 1
+			if cls:find("empty", 1, true) or cls:find("lost", 1, true) or cls:find("used", 1, true)
+				or cls:find("inactive", 1, true) or cls:find("dead", 1, true) then
+				spent = spent + 1
+			end
+		end
+	end
+	return {hearts = hearts, spent = spent}
+end
+
+-- The round summary screen: once per showing, every row's texts and its stars (SummaryStar,
+-- "Achieved" when earned), so the log tells what the stars are given for.
+function gate.read_summary()
+	local panel = hud_panel("RoundSummary")
+	local ok_v, vis = pcall(function() return panel and panel:IsVisible() end)
+	if not (ok_v and vis) then
+		run.summary_seen = false
+		return
+	end
+	if run.summary_seen then return end
+	run.summary_seen = true
+	local rows, cur = {}, nil
+	for _, n in ipairs(gate.dump(panel, 200)) do
+		if n.id and (n.id:match("^MainRow%d") or n.id:match("^BonusRow%d") or n.id:match("TotalRow")) then
+			cur = {row = n.id, texts = {}, stars = 0, earned = 0}
+			rows[#rows + 1] = cur
+		elseif cur then
+			local cls = n.cls or ""
+			if cls:find("SummaryStar", 1, true) then
+				cur.stars = cur.stars + 1
+				if cls:find("Achieved", 1, true) then cur.earned = cur.earned + 1 end
+			elseif n.text and #cur.texts < 4 then
+				cur.texts[#cur.texts + 1] = n.text
+			end
+		end
+	end
+	RUNLOG.event("round_summary", {enc = run.encounter, round = shared.round_num, rows = rows})
 end
 
 -- objective type -> done, straight from the stage list classes
@@ -20140,16 +20214,21 @@ local function selfplay_on_update_body()
 		return
 	end
 	if ext.check_auto_leave(hero, t) then return end
+	local p0 = os.clock()
 	read_hud()
+	pcall(gate.read_summary)
 	fight.verify_casts()
 	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
 		local why = run.probe_due.why
 		run.probe_due = nil
 		pcall(gate.probe, why)
 	end
+	local p1 = os.clock()
 	survey_optional(hero)
+	local p2 = os.clock()
 	if Entity.IsAlive(hero) then spot.scan(hero, t) else spot.active, spot.aim, spot.best = false, nil, nil end
 	if ext.enabled() then ext.tick(hero, t) end
+	local p3 = os.clock()
 	if ui.debug:Get() and t >= (run.next_beat or 0) and Entity.IsAlive(hero) then
 		run.next_beat = t + 1
 		local hp = Entity.GetHealth(hero) / math.max(1, Entity.GetMaxHealth(hero))
@@ -20242,6 +20321,7 @@ local function selfplay_on_update_body()
 		mark_ground(hero)
 	end
 	think(hero)
+	local p5 = os.clock()
 	-- Keep auto-leave countdown visible in the status bar while still ticking safely
 	if ext.leave_countdown_at then
 		set_task("leaving", math.max(1, math.ceil(ext.leave_countdown_at - t)))
@@ -20306,6 +20386,14 @@ local function selfplay_on_update_body()
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
 	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
+	-- the slowest of each part of the tick this stage, to find where a hitch comes from
+	if run.stage_stats then
+		local pr, p6 = run.stage_stats.prof, os.clock()
+		for k, v in pairs({hud = p1 - p0, survey = p2 - p1, scan = p3 - p2, between = c0 - p3, think = p5 - c0,
+			after = p6 - p5, total = p6 - p0}) do
+			if v * 1000 > (pr[k] or 0) then pr[k] = v * 1000 end
+		end
+	end
 end
 
 function selfplay.OnUpdate()

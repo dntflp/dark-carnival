@@ -323,6 +323,34 @@ run.probe_sig = nil
 check("probe: no HUD, no game mode -> no error", pcall(gate.probe, "empty"))
 RUNLOG.finish({})
 
+-- ---------- lives row and round summary ----------
+local lives_row = panel("LivesHearts", {"PlayerLives"}, {panel("", {"LifeHeart"}), panel("", {"LifeHeart"}), panel("", {"LifeHeart", "LifeHeartEmpty"})})
+local star_row = panel("MainRow0", {"SummaryRow"}, {panel("RowLabel", {}, {}, "Убито врагов"),
+	panel("RowStars", {"SummaryRowStars"}, {panel("Star0", {"SummaryStar", "Achieved"}), panel("Star1", {"SummaryStar", "Achieved"}), panel("Star2", {"SummaryStar"})})})
+local summary = panel("RoundSummary", {}, {panel("MainRowsContainer", {}, {star_row})})
+local summary_visible = true
+summary.IsVisible = function() return summary_visible end
+hud_panel = function(id) if id == "LivesHearts" then return lives_row elseif id == "RoundSummary" then return summary end end
+local lv = gate.read_lives()
+check("lives: hearts counted, the empty one spotted", lv and lv.hearts == 3 and lv.spent == 1, lv and (lv.hearts .. "/" .. lv.spent))
+check("dump: whole subtree with depth", #gate.dump(lives_row, 40) == 4 and gate.dump(lives_row, 40)[2].d == 1)
+RUNLOG.begin({hero = "summary"})
+run.summary_seen = false
+gate.read_summary()
+gate.read_summary() -- still showing: logged once
+local sum_name
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do sum_name = l end
+RUNLOG.finish({})
+local sum_text = FS[RUNLOG.dir .. sum_name] or ""
+check("round summary: logged once per showing", select(2, sum_text:gsub('"t":"round_summary"', "")) == 1)
+check("round summary: stars per row with their label", sum_text:find('"earned":2', 1, true) and sum_text:find('"stars":3', 1, true)
+	and sum_text:find("Убито врагов", 1, true), sum_text:sub(1, 300))
+summary_visible = false
+gate.read_summary()
+check("round summary: re-armed when it hides", run.summary_seen == false)
+hud_panel = function() return nil end
+check("lives: no row, no reading", gate.read_lives() == nil)
+
 -- ---------- stage summary ----------
 NPC.GetItemByIndex = function(h, i) if i == 0 then return {name = "item_wind_waker"} end end
 NPC.GetCurrentLevel = function() return 12 end

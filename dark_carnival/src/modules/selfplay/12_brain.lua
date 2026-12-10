@@ -1612,16 +1612,21 @@ local function selfplay_on_update_body()
 		return
 	end
 	if ext.check_auto_leave(hero, t) then return end
+	local p0 = os.clock()
 	read_hud()
+	pcall(gate.read_summary)
 	fight.verify_casts()
 	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
 		local why = run.probe_due.why
 		run.probe_due = nil
 		pcall(gate.probe, why)
 	end
+	local p1 = os.clock()
 	survey_optional(hero)
+	local p2 = os.clock()
 	if Entity.IsAlive(hero) then spot.scan(hero, t) else spot.active, spot.aim, spot.best = false, nil, nil end
 	if ext.enabled() then ext.tick(hero, t) end
+	local p3 = os.clock()
 	if ui.debug:Get() and t >= (run.next_beat or 0) and Entity.IsAlive(hero) then
 		run.next_beat = t + 1
 		local hp = Entity.GetHealth(hero) / math.max(1, Entity.GetMaxHealth(hero))
@@ -1714,6 +1719,7 @@ local function selfplay_on_update_body()
 		mark_ground(hero)
 	end
 	think(hero)
+	local p5 = os.clock()
 	-- Keep auto-leave countdown visible in the status bar while still ticking safely
 	if ext.leave_countdown_at then
 		set_task("leaving", math.max(1, math.ceil(ext.leave_countdown_at - t)))
@@ -1778,6 +1784,14 @@ local function selfplay_on_update_body()
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
 	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
+	-- the slowest of each part of the tick this stage, to find where a hitch comes from
+	if run.stage_stats then
+		local pr, p6 = run.stage_stats.prof, os.clock()
+		for k, v in pairs({hud = p1 - p0, survey = p2 - p1, scan = p3 - p2, between = c0 - p3, think = p5 - c0,
+			after = p6 - p5, total = p6 - p0}) do
+			if v * 1000 > (pr[k] or 0) then pr[k] = v * 1000 end
+		end
+	end
 end
 
 function selfplay.OnUpdate()
