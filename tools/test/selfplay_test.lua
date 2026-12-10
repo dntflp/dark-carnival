@@ -248,6 +248,28 @@ selfplay.OnGameEnd()
 check("OnGameEnd clears new timers", run.gather_next == nil and run.task_log == nil and run.threat_report_at == nil)
 check("task_age never negative", (function() run.task_since = GAME_TIME + 50 local a = task_age() run.task_since = nil return a == 0 end)())
 
+-- ---------- profiles ----------
+check("profile: Balanced by default", ui.profile:Get() == 1)
+check("profile: Balanced fights carefully (old default)", DC_COMBAT.careful() == true)
+apply_profile(2)
+check("profile Farm: thresholds", TUNE.harvest.hp_stop == 0.30 and TUNE.stack.min_units == 4 and TUNE.boss_coins.window == 14)
+check("profile Farm: cast gate follows", fight.STACK.hold_max == 3.5)
+ui.profile.value = 2
+check("profile Farm: aggressive combat", DC_COMBAT.careful() == false)
+apply_profile(0)
+check("profile Careful: thresholds", TUNE.harvest.hp_stop == 0.55 and TUNE.stack.min_units == 6 and TUNE.harvest.loot_radius == 1800)
+check("profile Careful: untouched fields back to base", TUNE.boss_coins.window == 9.5 and TUNE.boss_coins.radius == 2200)
+apply_profile(1)
+check("profile Balanced: everything back to base", TUNE.harvest.hp_stop == 0.40 and TUNE.stack.min_units == 5
+	and TUNE.stack.cast_hold_max == 3.0 and fight.STACK.hold_max == 3.0 and TUNE.kite_ahead == 0.35)
+ui.profile.value = 2
+run.profile = 1
+selfplay.OnUpdate()
+check("profile: a menu change is picked up on the next tick", run.profile == 2 and TUNE.harvest.hp_stop == 0.30)
+ui.profile.value = 1
+selfplay.OnUpdate()
+check("profile: and back", run.profile == 1 and TUNE.harvest.hp_stop == 0.40)
+
 _G.print = real_print
 real_print(string.format("SELFPLAY TESTS: %d passed, %d failed", passes, fails))
 FAILS = (FAILS or 0) + fails

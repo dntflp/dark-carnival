@@ -33,7 +33,8 @@ do
 	ui.custom_guide:ForceLocalization(S.guide_custom)
 	ui.custom_guide:ToolTip(S.guide_custom_tip)
 
-	local dbg_menu = PAGES.group(PAGES.shop, "Shop Debug")
+	-- Service > Debug, next to self-play's log switch
+	local dbg_menu = PAGES.group(PAGES.service, "Debug")
 	dbg_menu:ForceLocalization(language_code == "ru" and "Отладка" or "Debug")
 	ui.profile = dbg_menu:Find("Profile Shop Performance") or dbg_menu:Switch("Profile Shop Performance", false, "\u{f201}")
 	ui.profile:ForceLocalization(S.profile)

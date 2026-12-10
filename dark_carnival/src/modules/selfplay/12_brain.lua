@@ -1714,6 +1714,8 @@ local function selfplay_on_update_body()
 end
 
 function selfplay.OnUpdate()
+	local profile = ui.profile:Get()
+	if profile ~= run.profile then apply_profile(profile) end
 	local ok, err = pcall(selfplay_on_update_body)
 	-- whatever the tick ended on is the state (the body has many early returns)
 	task_commit()

@@ -68,6 +68,49 @@ local TUNE = {
 	},
 }
 
+-- Profiles (menu: General > Profile) rewrite parts of TUNE; Balanced is TUNE as written above.
+-- Careful and Balanced fight in the careful style (the old "Combat Style" default); Farm fights
+-- aggressively (DC_COMBAT.careful, set in the menu).
+local PROFILES = {
+	[0] = { -- Careful
+		harvest = {hp_stop = 0.55, crowd_mult = 1.1, crowd_mult_hurt = 0.8},
+		stack = {min_units = 6, hp_min = 0.65, hp_abort = 0.50, cast_hold_max = 2.0},
+		boss_coins = {hp_min = 0.40},
+		post_round_loot = {hp_min = 0.50},
+	},
+	[1] = {}, -- Balanced
+	[2] = { -- Farm
+		harvest = {hp_stop = 0.30, crowd_mult = 2.0, crowd_mult_hurt = 1.3, loot_radius = 2400, loot_settle = 1.8},
+		stack = {min_units = 4, hp_min = 0.40, hp_abort = 0.30, cast_hold_max = 3.5},
+		boss_coins = {window = 14, radius = 2800, hp_min = 0.20},
+		post_round_loot = {window = 8, radius = 2000},
+	},
+}
+local TUNE_BASE = {}
+for section, v in pairs(TUNE) do
+	if type(v) == "table" then
+		TUNE_BASE[section] = {}
+		for k, x in pairs(v) do TUNE_BASE[section][k] = x end
+	else
+		TUNE_BASE[section] = v
+	end
+end
+
+local function apply_profile(p)
+	for section, v in pairs(TUNE_BASE) do
+		if type(v) == "table" then
+			for k, x in pairs(v) do TUNE[section][k] = x end
+		else
+			TUNE[section] = v
+		end
+	end
+	for section, over in pairs(PROFILES[p] or {}) do
+		for k, x in pairs(over) do TUNE[section][k] = x end
+	end
+	fight.STACK.hold_max = TUNE.stack.cast_hold_max
+	run.profile = p
+end
+
 local function in_mode()
 	return Engine.IsInGame() and Engine.GetLevelNameShort() == "camp"
 end

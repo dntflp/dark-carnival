@@ -22,7 +22,10 @@ widget_mt.__index = function(t, k)
 	end
 end
 local function widget() return setmetatable({value = 0}, widget_mt) end
-Menu = {Find = function() return nil end, Create = function() return widget() end, Style = function() return {r = 0, g = 0, b = 0} end}
+-- every Menu.Create(tab path..., page, group) is recorded as "page/group", in order
+MENU_CREATES = {}
+Menu = {Find = function() return nil end, Style = function() return {r = 0, g = 0, b = 0} end,
+	Create = function(_, _, _, page, name) MENU_CREATES[#MENU_CREATES + 1] = tostring(page) .. "/" .. tostring(name) return widget() end}
 setmetatable(Menu, {__index = function() return function() return widget() end end})
 Log = {Write = function(s) LOGS[#LOGS + 1] = s; print("LOG: " .. s) end}
 -- Config persists in memory, so code that reads back what it wrote can be tested

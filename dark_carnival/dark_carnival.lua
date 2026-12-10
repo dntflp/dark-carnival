@@ -100,13 +100,24 @@ local M = {
 	shop = ru and "Лавка" or "Shop",
 	fight = ru and "Комбо" or "Combo",
 	helpers = ru and "Визуал" or "Visuals",
+	service = ru and "Сервис" or "Service",
 }
+
+-- one object per group for the whole script, so two modules can fill the same group
+-- (self-play and the build helper both put their switches in Service > Debug)
+local groups = {}
 
 ---@param page string one of the tab names above
 ---@param name string group id
 ---@return CMenuGroup
 function M.group(page, name)
-	return Menu.Create("Miscellaneous", "Other", "Dark Carnival", page, name)
+	local key = page .. "\0" .. name
+	local g = groups[key]
+	if not g then
+		g = Menu.Create("Miscellaneous", "Other", "Dark Carnival", page, name)
+		groups[key] = g
+	end
+	return g
 end
 
 ---@param page string
@@ -114,6 +125,16 @@ end
 ---@param widget string
 function M.find(page, group, widget)
 	return Menu.Find("Miscellaneous", "Other", "Dark Carnival", page, group, widget)
+end
+
+-- Tabs and groups show up in the order they are first created, and the modules load in callback
+-- order (self-play first, the updater near the end). Open each tab with its first group here, so the
+-- tabs read Bot, Lobby, Shop, Combo, Visuals, Service whatever loads first.
+for _, first in ipairs({
+	{M.autoplay, "Self-Play"}, {M.pick, "Hero Select"}, {M.shop, "Build Helper"},
+	{M.fight, "Combo"}, {M.helpers, "Visuals"}, {M.service, "Updates"},
+}) do
+	M.group(first[1], first[2])
 end
 
 return M
@@ -5572,16 +5593,16 @@ local threat = fight.threat
 --#region Text
 local TEXT = {
 	en = {
-		group = "General", tasks = "Behavior",
-		leave_grp = "Disconnect & Leavers", compat_grp = "Control & Misc",
+		group = "General", grp_combat = "Combat", grp_objectives = "Objectives", grp_loot = "Loot & Stage Exit",
+		leave_grp = "Leaving the Match", compat_grp = "Compatibility", grp_debug = "Debug",
+		profile = "Profile", profile_modes = {"Careful", "Balanced", "Farm"},
+		profile_tip = "How much risk the bot takes, in one choice.\nCareful: leaves a fight and the arena earlier, gathers packs only when healthy.\nBalanced: the default (careful combat, as before).\nFarm: aggressive combat, stays longer for mobs and loot, pulls packs at lower HP, sweeps boss coins wider.",
 		enable = "Enable", enable_tip = "Runs the full match automatically.\nPause anytime with the key below or while holding Combo.",
 		key = "Pause Key", key_tip = "Toggle pause during a match.",
 		lock_camera = "Lock Camera", lock_camera_tip = "Follows your hero. Hold middle mouse to look around.",
 		auto_dc_end = "Fast Leave After Match", auto_dc_end_tip = "Disconnects on the post-game screen so Auto-Search queues faster.",
 		auto_dc_delay = "Leave Delay", auto_dc_delay_tip = "Seconds to wait after victory or defeat before disconnecting.",
 		fight = "Cast Spells", fight_tip = "Uses abilities in combat and aims AoE at groups.",
-		fight_style = "Combat Style", fight_style_tip = "Careful (old, pre-2.5) attacks less and plays safer: pulls back earlier, keeps more berth, saves ults for bosses. Aggressive (current) dives in the same way it does now.",
-		fight_style_modes = {"Careful (old)", "Aggressive (current)"},
 		level = "Auto-Level", level_tip = "Levels ultimate first, then priority spells for your hero.",
 		objectives = "Quests & Shop", objectives_tip = "Talks to NPCs, opens chests, buys items, steps on ready plates.",
 		optional = "Bonus Tasks", optional_tip = "Cages, outposts, buttons, capture rings, crystals and VIP escort.",
@@ -5627,16 +5648,16 @@ local TEXT = {
 		},
 	},
 	ru = {
-		group = "Основное", tasks = "Поведение",
-		leave_grp = "Выход и ливеры", compat_grp = "Управление",
+		group = "Основное", grp_combat = "Бой", grp_objectives = "Задания", grp_loot = "Лут и выход с этапа",
+		leave_grp = "Выход из матча", compat_grp = "Совместимость", grp_debug = "Отладка",
+		profile = "Профиль", profile_modes = {"Осторожный", "Сбалансированный", "Фарм"},
+		profile_tip = "Насколько бот рискует — одним выбором.\nОсторожный: раньше уходит из драки и с арены, стак собирает только на хорошем HP.\nСбалансированный: по умолчанию (аккуратный бой, как раньше).\nФарм: агрессивный бой, дольше добивает мобов и собирает лут, стягивает стаки на меньшем HP, шире собирает монеты с босса.",
 		enable = "Включить", enable_tip = "Полностью играет матч за вас.\nПауза по кнопке ниже или пока зажато комбо.",
 		key = "Пауза", key_tip = "Временно поставить бота на паузу или продолжить.",
 		lock_camera = "Камера на герое", lock_camera_tip = "Держит героя в центре экрана. Зажмите СКМ, чтобы осмотреться.",
 		auto_dc_end = "Быстрый выход в конце", auto_dc_end_tip = "Сразу делает disconnect после матча, чтобы быстрее искать новый.",
 		auto_dc_delay = "Задержка выхода", auto_dc_delay_tip = "Пауза на экране итогов перед выходом.",
 		fight = "Скиллы в бою", fight_tip = "Использует способности и кидает AoE в скопления врагов.",
-		fight_style = "Стиль боя", fight_style_tip = "Старый (до 2.5) — меньше агрессии: отступает раньше, держит дистанцию, бережёт ульту под босса. Нынешний — как сейчас, врывается в толпу.",
-		fight_style_modes = {"Старый (аккуратный)", "Нынешний (агрессивный)"},
 		level = "Прокачка скиллов", level_tip = "Автоматически качает ульту и приоритетные навыки героя.",
 		objectives = "Квесты и лавка", objectives_tip = "NPC, сундуки, автозакуп в лавке, плиты готовности и выход за кулисы.",
 		optional = "Доп. задания", optional_tip = "Клетка, аванпосты, кнопки, захват точек, кристаллы и VIP.",
@@ -5690,14 +5711,35 @@ local S = TEXT[language_code] or TEXT.en
 --#endregion
 
 --#region Menu
-local main = PAGES.group(PAGES.autoplay, "Self-Play")
-main:ForceLocalization(S.group)
-local tasks = PAGES.group(PAGES.autoplay, "What It Does")
-tasks:ForceLocalization(S.tasks)
+-- Bot tab: General (on/off, profile), Combat, Objectives, Loot & Exit, Leaving the Match.
+-- Service tab: Compatibility and Debug (shared with the build helper).
+local function group(page, id, title)
+	local g = PAGES.group(page, id)
+	g:ForceLocalization(title)
+	return g
+end
+local main = group(PAGES.autoplay, "Self-Play", S.group)
+local combat = group(PAGES.autoplay, "Combat", S.grp_combat)
+local quests = group(PAGES.autoplay, "Objectives", S.grp_objectives)
+local loot = group(PAGES.autoplay, "Loot & Exit", S.grp_loot)
 
 local ui = {}
 local function switch(group, id, default, icon, title, tip)
 	local w = group:Find(id) or group:Switch(id, default, icon)
+	w:ForceLocalization(title)
+	w:ToolTip(tip)
+	return w
+end
+local function slider(group, id, min, max, default, fmt, icon, title, tip)
+	local w = group:Find(id) or group:Slider(id, min, max, default, fmt)
+	w:Icon(icon)
+	w:ForceLocalization(title)
+	w:ToolTip(tip)
+	return w
+end
+local function combo(group, id, items, default, icon, title, tip)
+	local w = group:Find(id) or group:Combo(id, items, default)
+	w:Icon(icon)
 	w:ForceLocalization(title)
 	w:ToolTip(tip)
 	return w
@@ -5707,66 +5749,51 @@ do
 	ui.key = main:Find("Pause Key") or main:Bind("Pause Key", Enum.ButtonCode.KEY_F7, "\u{f04c}")
 	ui.key:ForceLocalization(S.key)
 	ui.key:ToolTip(S.key_tip)
+	-- 0 = Careful, 1 = Balanced, 2 = Farm: TUNE thresholds (03_state) and how bold combat is
+	-- (the old "Combat Style" defaulted to careful, so only Farm fights aggressively)
+	ui.profile = combo(main, "Profile", S.profile_modes, 1, "\u{f1de}", S.profile, S.profile_tip)
 	ui.lock_camera = switch(main, "Lock Camera on Hero", true, "\u{f030}", S.lock_camera, S.lock_camera_tip)
 	ui.status = switch(main, "Show Status", true, "\u{f108}", S.status, S.status_tip)
 
-	ui.fight = switch(tasks, "Fight", true, "\u{f71d}", S.fight, S.fight_tip)
-	-- 0 = Careful (old, pre-2.5), 1 = Aggressive (current). Read everywhere combat decides how bold to be.
-	ui.fight_style = tasks:Find("Combat Style") or tasks:Combo("Combat Style", S.fight_style_modes, 0)
-	ui.fight_style:Icon("\u{f6e3}")
-	ui.fight_style:ForceLocalization(S.fight_style)
-	ui.fight_style:ToolTip(S.fight_style_tip)
-	ui.items = switch(tasks, "Use Items", true, "\u{f290}", S.items, S.items_tip)
-	ui.level = switch(tasks, "Level Spells", true, "\u{f062}", S.level, S.level_tip)
-	ui.objectives = switch(tasks, "Objectives", true, "\u{f0ae}", S.objectives, S.objectives_tip)
-	ui.optional = switch(tasks, "Optional Objectives", true, "\u{f005}", S.optional, S.optional_tip)
-	ui.party_roles = switch(tasks, "Party Roles", true, "\u{f0c0}", S.party_roles, S.party_roles_tip)
-	ui.sideshows = switch(tasks, "Sideshows", true, "\u{f630}", S.sideshows, S.sideshows_tip)
-	ui.spotlight = switch(tasks, "Boss Spotlight", true, "\u{f185}", S.spotlight, S.spotlight_tip)
-	ui.boss_coins = switch(tasks, "Loot Boss Coins", true, "\u{f51e}", S.boss_coins, S.boss_coins_tip)
-	ui.stack = switch(tasks, "Stack & Burst", true, "\u{f1e0}", S.stack, S.stack_tip)
-	ui.harvest = switch(tasks, "Clear Before Exit", true, "\u{f1b8}", S.harvest, S.harvest_tip)
-	ui.harvest_time = tasks:Find("Clear Time Limit") or tasks:Slider("Clear Time Limit", 0, 45, 18, "%ds")
-	ui.harvest_time:Icon("\u{f017}")
-	ui.harvest_time:ForceLocalization(S.harvest_time)
-	ui.harvest_time:ToolTip(S.harvest_time_tip)
-	-- dynamic reader for code that runs before the menu is (precious_ok lives earlier in the file)
-	DC_COMBAT.careful = function() return ui.fight_style == nil or ui.fight_style:Get() == 0 end
+	ui.fight = switch(combat, "Fight", true, "\u{f71d}", S.fight, S.fight_tip)
+	ui.items = switch(combat, "Use Items", true, "\u{f290}", S.items, S.items_tip)
+	ui.level = switch(combat, "Level Spells", true, "\u{f062}", S.level, S.level_tip)
+	ui.stack = switch(combat, "Stack & Burst", true, "\u{f1e0}", S.stack, S.stack_tip)
+	ui.spotlight = switch(combat, "Boss Spotlight", true, "\u{f185}", S.spotlight, S.spotlight_tip)
 
-	local leave_g = PAGES.group(PAGES.autoplay, "Auto-Leave")
-	leave_g:ForceLocalization(S.leave_grp)
-	ui.auto_dc_end = switch(leave_g, "Auto Disconnect End", true, "\u{f011}", S.auto_dc_end, S.auto_dc_end_tip)
-	ui.auto_dc_delay = leave_g:Find("End Disconnect Delay") or leave_g:Slider("End Disconnect Delay", 1, 20, 3, "%ds")
-	ui.auto_dc_delay:Icon("\u{f252}")
-	ui.auto_dc_delay:ForceLocalization(S.auto_dc_delay)
-	ui.auto_dc_delay:ToolTip(S.auto_dc_delay_tip)
-	ui.safe_leave = switch(leave_g, "Safe Leave", true, "\u{f2f5}", S.safe_leave, S.safe_leave_tip)
-	ui.auto_reconnect = switch(leave_g, "Auto Reconnect", true, "\u{f021}", S.auto_reconnect, S.auto_reconnect_tip)
-	ui.auto_leave = leave_g:Find("Auto Leave") or leave_g:Combo("Auto Leave", S.auto_leave_modes, 1)
-	ui.auto_leave:Icon("\u{f2f5}")
-	ui.auto_leave:ForceLocalization(S.auto_leave)
-	ui.auto_leave:ToolTip(S.auto_leave_tip)
-	ui.leave_dc_wait = leave_g:Find("Disconnect Wait") or leave_g:Slider("Disconnect Wait", 60, 600, 240, "%ds")
-	ui.leave_dc_wait:Icon("\u{f017}")
-	ui.leave_dc_wait:ForceLocalization(S.leave_dc_wait)
-	ui.leave_dc_wait:ToolTip(S.leave_dc_wait_tip)
-	ui.leave_abandon = switch(leave_g, "Leave Lobby", true, "\u{f08b}", S.leave_abandon, S.leave_abandon_tip)
+	ui.objectives = switch(quests, "Objectives", true, "\u{f0ae}", S.objectives, S.objectives_tip)
+	ui.optional = switch(quests, "Optional Objectives", true, "\u{f005}", S.optional, S.optional_tip)
+	ui.party_roles = switch(quests, "Party Roles", true, "\u{f0c0}", S.party_roles, S.party_roles_tip)
+	ui.sideshows = switch(quests, "Sideshows", true, "\u{f630}", S.sideshows, S.sideshows_tip)
+
+	ui.boss_coins = switch(loot, "Loot Boss Coins", true, "\u{f51e}", S.boss_coins, S.boss_coins_tip)
+	ui.harvest = switch(loot, "Clear Before Exit", true, "\u{f1b8}", S.harvest, S.harvest_tip)
+	ui.harvest_time = slider(loot, "Clear Time Limit", 0, 45, 18, "%ds", "\u{f017}", S.harvest_time, S.harvest_time_tip)
+	-- dynamic reader for code that runs before the menu is (precious_ok lives earlier in the file)
+	DC_COMBAT.careful = function() return ui.profile == nil or ui.profile:Get() ~= 2 end
+
+	local leave_g = group(PAGES.autoplay, "Auto-Leave", S.leave_grp)
+	-- the session status sits on top: it is what you look for in this group
 	ui.leave_status = leave_g:Find("Session Status") or leave_g:Label(S.session_lbl .. S.sess.idle)
 	pcall(function() ui.leave_status:ForceLocalization(S.session_lbl .. S.sess.idle) end)
+	ui.auto_dc_end = switch(leave_g, "Auto Disconnect End", true, "\u{f011}", S.auto_dc_end, S.auto_dc_end_tip)
+	ui.auto_dc_delay = slider(leave_g, "End Disconnect Delay", 1, 20, 3, "%ds", "\u{f252}", S.auto_dc_delay, S.auto_dc_delay_tip)
+	ui.safe_leave = switch(leave_g, "Safe Leave", true, "\u{f2f5}", S.safe_leave, S.safe_leave_tip)
+	ui.auto_reconnect = switch(leave_g, "Auto Reconnect", true, "\u{f021}", S.auto_reconnect, S.auto_reconnect_tip)
+	ui.auto_leave = combo(leave_g, "Auto Leave", S.auto_leave_modes, 1, "\u{f2f5}", S.auto_leave, S.auto_leave_tip)
+	ui.leave_dc_wait = slider(leave_g, "Disconnect Wait", 60, 600, 240, "%ds", "\u{f017}", S.leave_dc_wait, S.leave_dc_wait_tip)
+	ui.leave_abandon = switch(leave_g, "Leave Lobby", true, "\u{f08b}", S.leave_abandon, S.leave_abandon_tip)
 
-	local compat_g = PAGES.group(PAGES.autoplay, "Compatibility")
-	compat_g:ForceLocalization(S.compat_grp)
+	local compat_g = group(PAGES.service, "Compatibility", S.compat_grp)
 	ui.yield_manual = switch(compat_g, "Yield to Manual Clicks", true, "\u{f245}", S.yield_manual, S.yield_manual_tip)
-	ui.dodge_yield = compat_g:Find("Dodge Yield") or compat_g:Slider("Dodge Yield", 200, 1500, 550, "%dms")
-	ui.dodge_yield:Icon("\u{f252}")
-	ui.dodge_yield:ForceLocalization(S.dodge_yield)
-	ui.dodge_yield:ToolTip(S.dodge_yield_tip)
-	ui.debug = switch(compat_g, "Debug Log", false, "\u{f188}", S.debug, S.debug_tip)
+	ui.dodge_yield = slider(compat_g, "Dodge Yield", 200, 1500, 550, "%dms", "\u{f252}", S.dodge_yield, S.dodge_yield_tip)
+
+	local debug_g = group(PAGES.service, "Debug", S.grp_debug)
+	ui.debug = switch(debug_g, "Debug Log", false, "\u{f188}", S.debug, S.debug_tip)
 end
 
 local font = Render.LoadFont("Inter", Enum.FontCreate.FONTFLAG_ANTIALIAS, 600)
 --#endregion
-
 --#region State
 local TAG = "dc_selfplay"
 local ORDER = Enum.UnitOrder
@@ -5836,6 +5863,49 @@ local TUNE = {
 		late_after = 2.5,       -- seconds into the rush before committing anyway
 	},
 }
+
+-- Profiles (menu: General > Profile) rewrite parts of TUNE; Balanced is TUNE as written above.
+-- Careful and Balanced fight in the careful style (the old "Combat Style" default); Farm fights
+-- aggressively (DC_COMBAT.careful, set in the menu).
+local PROFILES = {
+	[0] = { -- Careful
+		harvest = {hp_stop = 0.55, crowd_mult = 1.1, crowd_mult_hurt = 0.8},
+		stack = {min_units = 6, hp_min = 0.65, hp_abort = 0.50, cast_hold_max = 2.0},
+		boss_coins = {hp_min = 0.40},
+		post_round_loot = {hp_min = 0.50},
+	},
+	[1] = {}, -- Balanced
+	[2] = { -- Farm
+		harvest = {hp_stop = 0.30, crowd_mult = 2.0, crowd_mult_hurt = 1.3, loot_radius = 2400, loot_settle = 1.8},
+		stack = {min_units = 4, hp_min = 0.40, hp_abort = 0.30, cast_hold_max = 3.5},
+		boss_coins = {window = 14, radius = 2800, hp_min = 0.20},
+		post_round_loot = {window = 8, radius = 2000},
+	},
+}
+local TUNE_BASE = {}
+for section, v in pairs(TUNE) do
+	if type(v) == "table" then
+		TUNE_BASE[section] = {}
+		for k, x in pairs(v) do TUNE_BASE[section][k] = x end
+	else
+		TUNE_BASE[section] = v
+	end
+end
+
+local function apply_profile(p)
+	for section, v in pairs(TUNE_BASE) do
+		if type(v) == "table" then
+			for k, x in pairs(v) do TUNE[section][k] = x end
+		else
+			TUNE[section] = v
+		end
+	end
+	for section, over in pairs(PROFILES[p] or {}) do
+		for k, x in pairs(over) do TUNE[section][k] = x end
+	end
+	fight.STACK.hold_max = TUNE.stack.cast_hold_max
+	run.profile = p
+end
 
 local function in_mode()
 	return Engine.IsInGame() and Engine.GetLevelNameShort() == "camp"
@@ -19411,6 +19481,8 @@ local function selfplay_on_update_body()
 end
 
 function selfplay.OnUpdate()
+	local profile = ui.profile:Get()
+	if profile ~= run.profile then apply_profile(profile) end
 	local ok, err = pcall(selfplay_on_update_body)
 	-- whatever the tick ended on is the state (the body has many early returns)
 	task_commit()
@@ -20815,7 +20887,8 @@ do
 	ui.custom_guide:ForceLocalization(S.guide_custom)
 	ui.custom_guide:ToolTip(S.guide_custom_tip)
 
-	local dbg_menu = PAGES.group(PAGES.shop, "Shop Debug")
+	-- Service > Debug, next to self-play's log switch
+	local dbg_menu = PAGES.group(PAGES.service, "Debug")
 	dbg_menu:ForceLocalization(language_code == "ru" and "Отладка" or "Debug")
 	ui.profile = dbg_menu:Find("Profile Shop Performance") or dbg_menu:Switch("Profile Shop Performance", false, "\u{f201}")
 	ui.profile:ForceLocalization(S.profile)
@@ -30058,7 +30131,7 @@ local language_code = language_name and language_name:match("%a+")
 local S = TEXT[language_code] or TEXT.en
 
 local function group(name, title)
-	local g = PAGES.group(PAGES.shop, name)
+	local g = PAGES.group(PAGES.service, name)
 	g:ForceLocalization(title)
 	return g
 end

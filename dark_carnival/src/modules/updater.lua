@@ -20,7 +20,7 @@ local language_code = language_name and language_name:match("%a+")
 local S = TEXT[language_code] or TEXT.en
 
 local function group(name, title)
-	local g = PAGES.group(PAGES.shop, name)
+	local g = PAGES.group(PAGES.service, name)
 	g:ForceLocalization(title)
 	return g
 end
