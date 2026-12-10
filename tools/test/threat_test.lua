@@ -1,0 +1,261 @@
+-- appended after the header + assets of the bundle: locals like __require / __world are in scope
+;(function()
+local fails, passes = 0, 0
+local function check(name, cond, extra)
+	if cond then passes = passes + 1 else fails = fails + 1; print("FAIL: " .. name .. (extra and (" -- " .. tostring(extra)) or "")) end
+end
+local function near(a, b, eps) return math.abs(a - b) <= (eps or 1e-6) end
+
+-- ---------- world mocks ----------
+local ents, next_id = {}, 1
+local function unit(o)
+	o.id = next_id; next_id = next_id + 1
+	o.team = o.team or 3; o.hp = o.hp or 1000; o.maxhp = o.maxhp or 1000
+	o.name = o.name or "npc_creep"; o.speed = o.speed or 300; o.range = o.range or 100
+	ents[#ents + 1] = o
+	return o
+end
+local HERO = unit({name = "npc_dota_hero_venomancer", team = 2, x = 0, y = 0, hero = true, hp = 1000, maxhp = 1000})
+Heroes.GetLocal = function() return HERO end
+Heroes.GetAll = function() local r = {} for _, e in ipairs(ents) do if e.hero then r[#r + 1] = e end end return r end
+Heroes.InRadius = function() return {} end
+Players.GetLocal = function() return {} end
+Entity.GetIndex = function(e) return e.id end
+Entity.GetTeamNum = function(e) return e.team end
+Entity.IsAlive = function() return true end
+Entity.IsDormant = function() return false end
+Entity.GetAbsOrigin = function(e) return Vector(e.x, e.y, 0) end
+Entity.GetHealth = function(e) return e.hp end
+Entity.GetMaxHealth = function(e) return e.maxhp end
+NPC.GetUnitName = function(e) return e.name end
+NPC.IsIllusion = function() return false end
+NPC.IsAttacking = function(e) return e.attacking == true end
+NPC.GetAttackRange = function(e) return e.range end
+NPC.GetAttackRangeBonus = function() return 0 end
+NPC.GetHullRadius = function() return 24 end
+NPC.GetMoveSpeed = function(e) return e.speed end
+NPC.GetMana = function() return 500 end
+NPC.GetMaxMana = function() return 500 end
+NPC.HasState = function() return false end
+NPC.GetModifiers = function() return {} end
+NPC.GetAbilityByIndex = function() return nil end
+NPC.GetCastRangeBonus = function() return 0 end
+NPC.GetMinDamage = function() return 0 end
+NPC.GetBonusDamage = function() return 0 end
+NPC.IsHero = function(e) return e.hero == true end
+NPC.IsBoss = function(e) return e.boss == true end
+NPC.IsAncient = function() return false end
+NPC.IsVisible = function() return true end
+NPC.IsWaitingToSpawn = function() return false end
+NPCs.GetAll = function() return ents end
+local shared = __require("assets.dc_shared")
+local threat = __require("assets.dc_threat")
+local fight = __require("assets.dc_fight")
+check("fight.threat wired", fight.threat == threat)
+
+-- ---------- stacks ----------
+local function rec(x, y, extra)
+	local u = {x = x, y = y, vx = 0, vy = 0, weight = 1, hull = 24, npc = unit({x = x, y = y})}
+	for k, v in pairs(extra or {}) do u[k] = v end
+	return u
+end
+local list = {}
+for i = 1, 6 do list[#list + 1] = rec(math.cos(i) * 80, math.sin(i) * 80) end
+for i = 1, 3 do list[#list + 1] = rec(1000 + i * 30, 0) end
+local packs = threat.stacks(list, 200, 0, 3)
+check("stacks: two packs", #packs == 2, #packs)
+check("stacks: big pack first with 6", packs[1] and packs[1].hits == 6, packs[1] and packs[1].hits)
+check("stacks: big pack centred near origin", packs[1] and math.abs(packs[1].x) < 60 and math.abs(packs[1].y) < 60)
+check("stacks: second pack has 3", packs[2] and packs[2].hits == 3, packs[2] and packs[2].hits)
+local epi = threat.epicenter(packs[1])
+local best_d = math.huge
+for _, u in ipairs(packs[1].members) do best_d = math.min(best_d, math.sqrt((u.x - packs[1].x) ^ 2 + (u.y - packs[1].y) ^ 2)) end
+check("epicenter is the member nearest the centre", epi and near(math.sqrt((epi.x - packs[1].x) ^ 2 + (epi.y - packs[1].y) ^ 2), best_d))
+check("stacks: empty list", #threat.stacks({}, 200, 0, 3) == 0)
+-- prediction is used: units that will walk into the circle count `t` seconds ahead
+local moving = {rec(-400, 0, {vx = 400}), rec(400, 0, {vx = -400}), rec(0, 0)}
+check("stacks with t uses predicted positions", threat.stacks(moving, 100, 1.0, 1)[1].hits == 3)
+local nh, lh = threat.convergence(moving, 0, 0, 100, 1.0)
+check("convergence: 1 now, 3 later", nh == 1 and lh == 3, nh .. "/" .. lh)
+
+-- ---------- pressure ----------
+local src = {{x = 0, y = 0, vx = 0, vy = 0, reach = 150, threat = 2}}
+check("pressure inside reach = threat", near(threat.pressure(src, 100, 0, 0), 2))
+check("pressure fades halfway", near(threat.pressure(src, 300, 0, 0), 1), threat.pressure(src, 300, 0, 0))
+check("pressure zero beyond falloff", threat.pressure(src, 500, 0, 0) == 0)
+local mover = {{x = 0, y = 0, vx = 500, vy = 0, reach = 150, threat = 2}}
+check("pressure follows prediction", near(threat.pressure(mover, 500, 0, 1.0), 2) and threat.pressure(mover, 500, 0, 0) == 0)
+local cx, cy, cp = threat.calmest(src, 0, 0, 500, 0, 8)
+check("calmest picks a zero-pressure spot", cp == 0)
+check("calmest honours veto", threat.calmest(src, 0, 0, 400, 0, 8, function() return false end) == nil)
+
+-- ---------- hazards / install ----------
+shared.danger_at = nil
+threat.install()
+check("install fills shared.danger_at", shared.danger_at == threat.hazard_at)
+local other = function() return 0 end
+shared.danger_at = other
+threat.install()
+check("install keeps someone else's danger_at", shared.danger_at == other)
+__world.gen = __world.gen + 1
+check("no hazards -> 0", threat.hazard_at(0, 0) == 0)
+local caster = unit({x = 300, y = 0})
+local slam = {phase = true}
+NPC.GetAbilityByIndex = function(e, i) if e == caster and i == 0 then return slam end return nil end
+Ability.IsInAbilityPhase = function(a) return a.phase == true end
+Ability.GetBehavior = function(a) return a.beh or 4 end
+Ability.GetLevel = function(a) return a.level or 1 end
+Ability.GetLevelSpecialValueFor = function(a, key) return (a.specials or {radius = 250})[key] or 0 end
+__world.gen = __world.gen + 1
+check("wind-up no-target AoE is a hazard", threat.hazard_at(350, 0) == 1)
+check("outside the wind-up radius is safe", threat.hazard_at(900, 0) == 0)
+slam.phase = false
+__world.gen = __world.gen + 1
+check("hazard gone once the cast ends", threat.hazard_at(350, 0) == 0)
+caster.x = 5000
+slam.phase = true
+__world.gen = __world.gen + 1
+check("far casters ignored", threat.hazard_at(5000, 0) == 0)
+slam.phase = false
+NPC.GetAbilityByIndex = function() return nil end
+
+-- ---------- prediction scoring ----------
+threat.forget()
+-- a creep chasing a kiting hero (hero a bit faster, turning every 1.5s): pursuit beats linear
+local chaser = unit({name = "npc_chaser", x = 600, y = 0, speed = 300, range = 100})
+local cvx, cvy, px, py = 0, 0, chaser.x, chaser.y
+local model
+HERO.x, HERO.y = 0, 0
+local heading = 0
+for step = 1, 600 do
+	GAME_TIME = GAME_TIME + 0.05
+	__world.gen = __world.gen + 1
+	if step % 30 == 0 then heading = heading + 2.2 end
+	HERO.x, HERO.y = HERO.x + math.cos(heading) * 330 * 0.05, HERO.y + math.sin(heading) * 330 * 0.05
+	local dx, dy = HERO.x - chaser.x, HERO.y - chaser.y
+	local d = math.sqrt(dx * dx + dy * dy)
+	if d > 124 then chaser.x, chaser.y = chaser.x + dx / d * 300 * 0.05, chaser.y + dy / d * 300 * 0.05 end
+	cvx, cvy = cvx * 0.4 + (chaser.x - px) / 0.05 * 0.6, cvy * 0.4 + (chaser.y - py) / 0.05 * 0.6
+	px, py = chaser.x, chaser.y
+	_, _, model = threat.observe(chaser, chaser.x, chaser.y, cvx, cvy)
+end
+check("chasing creep: pursue model wins", model == "pursue", model)
+print("  " .. threat.report())
+-- a creep walking a straight patrol: linear stays (pursue would turn it toward the hero)
+threat.forget()
+local walker = unit({name = "npc_walker", x = -2000, y = 1500, speed = 300})
+HERO.x, HERO.y = 0, 0
+for step = 1, 300 do
+	GAME_TIME = GAME_TIME + 0.05
+	__world.gen = __world.gen + 1
+	walker.x = walker.x + 300 * 0.05
+	_, _, model = threat.observe(walker, walker.x, walker.y, 300, 0)
+end
+check("straight walker: linear model wins", model == "linear", model)
+-- time going backwards (new match) resets a unit's record without errors
+GAME_TIME = 5
+local ok = pcall(threat.observe, walker, 0, 0, 0, 0)
+check("observe survives a clock reset", ok)
+GAME_TIME = 1000
+
+-- ---------- cast gate (Stack & Burst) ----------
+local casts = {}
+Ability.CastNoTarget = function(a) casts[#casts + 1] = {a = a} end
+Ability.CastTarget = function(a, t) casts[#casts + 1] = {a = a, t = t} end
+Ability.CastPosition = function(a, p) casts[#casts + 1] = {a = a, p = p} end
+Ability.GetName = function(a) return a.name end
+Ability.IsHidden = function() return false end
+Ability.IsCastable = function() return true end
+Ability.GetCastPoint = function() return 0 end
+Ability.GetCastRange = function(a) return a.range or 0 end
+Ability.GetTargetTeam = function(a) return a.team or 0 end
+Ability.IsUltimate = function(a) return a.ult == true end
+Ability.GetCooldownLength = function() return 60 end
+Ability.GetManaCost = function() return 0 end
+Ability.GetCooldown = function() return 0 end
+local ult_n = 0
+local function new_ult(beh, team, range)
+	ult_n = ult_n + 1
+	local a = unit({name = "ult" .. ult_n}) -- entindex
+	a.ult, a.beh, a.team, a.range, a.level = true, beh, team, range, 1
+	a.specials = {radius = 300}
+	return a
+end
+HERO.x, HERO.y = 0, 0
+local function heavy(x, y, extra)
+	local u = rec(x, y, extra)
+	u.hits_to_kill, u.hp, u.big, u.hero = 10, 1000, false, false
+	return u
+end
+local function ctx_for(units, hp)
+	local ctx = fight.context(HERO, units, nil, "t", false)
+	ctx.hp = hp or 1
+	return ctx
+end
+-- A: 3 in the circle of 6 around -> wait, then fire after hold_max
+fight.STACK.enabled, fight.STACK.hold_max = true, 2.5
+local A = new_ult(4, 0, 0)
+local units = {heavy(50, 0), heavy(-50, 0), heavy(0, 60), heavy(900, 0), heavy(950, 50), heavy(1000, 0)}
+casts = {}
+local fired_at
+for i = 0, 20 do
+	GAME_TIME = 1000 + i * 0.2
+	if fight.cast_spell(A, ctx_for(units)) then fired_at = GAME_TIME - 1000 break end
+end
+check("thin pack: ult waits instead of firing at once", fired_at ~= nil and fired_at >= 2.5, fired_at)
+check("thin pack: fires after hold_max", fired_at ~= nil and fired_at <= 3.0, fired_at)
+-- B: tight pack of 5 -> immediate
+GAME_TIME = 2000
+local B = new_ult(4, 0, 0)
+local tight = {heavy(30, 0), heavy(-30, 0), heavy(0, 40), heavy(0, -40), heavy(60, 60)}
+check("tight pack: ult fires immediately", fight.cast_spell(B, ctx_for(tight)) == true)
+-- C: a boss in the fight -> immediate even when thin
+GAME_TIME = 3000
+local C = new_ult(4, 0, 0)
+local with_boss = {heavy(50, 0), heavy(900, 0), heavy(950, 0), heavy(1000, 0), heavy(1100, 0)}
+with_boss[1].big, with_boss[1].weight = true, 3
+check("boss present: no waiting", fight.cast_spell(C, ctx_for(with_boss)) == true)
+-- D: hurt hero -> immediate
+GAME_TIME = 4000
+local D = new_ult(4, 0, 0)
+check("hurt hero: no waiting", fight.cast_spell(D, ctx_for(units, 0.3)) == true)
+-- E: switch off -> old behaviour (immediate)
+GAME_TIME = 5000
+fight.STACK.enabled = false
+local E = new_ult(4, 0, 0)
+check("Stack & Burst off: old behaviour", fight.cast_spell(E, ctx_for(units)) == true)
+fight.STACK.enabled = true
+-- F: unit-target ult with radius (Noxious Plague) -> epicenter of the pack, not the focus
+GAME_TIME = 6000
+local F = new_ult(8, 2, 700)
+local lone = heavy(300, 0)
+local pack = {heavy(500, 400), heavy(560, 420), heavy(520, 460), heavy(480, 380), heavy(540, 400)}
+local all = {lone}
+for _, u in ipairs(pack) do all[#all + 1] = u end
+casts = {}
+local cctx = ctx_for(all)
+cctx.focus = lone
+local okF = fight.cast_spell(F, cctx)
+local tgt = casts[1] and casts[1].t
+local in_pack = false
+for _, u in ipairs(pack) do if tgt == u.npc then in_pack = true end end
+check("unit ult: fired", okF == true)
+check("unit ult: target is inside the pack, not the focus", in_pack, tgt and tgt.name)
+-- G: a non-precious spell is never held
+GAME_TIME = 7000
+Ability.GetCooldownLength = function() return 8 end
+local G = new_ult(4, 0, 0)
+G.ult = false
+check("short-cooldown AoE: never held", fight.cast_spell(G, ctx_for(units)) == true)
+-- H: stack_spell finds a ready precious AoE
+Ability.GetCooldownLength = function() return 60 end
+local H = new_ult(4, 0, 0)
+local saved = fight.hero_spells
+fight.hero_spells = function() return {H} end
+local sab, srad, skind = fight.stack_spell(HERO)
+check("stack_spell returns the ready ult", sab == H and srad == 300 and skind == "around", tostring(skind))
+fight.hero_spells = saved
+
+print(string.format("THREAT TESTS: %d passed, %d failed", passes, fails))
+FAILS = (FAILS or 0) + fails
+end)()

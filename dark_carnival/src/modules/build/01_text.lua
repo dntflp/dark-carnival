@@ -1,0 +1,76 @@
+--#region Text
+local TEXT = {
+	en = {
+		group = "Build Helper", enable = "Enable",
+		enable_tip = "Shows winrates, item picks, build guide and skill hints.\nRequired for bot auto-buy.",
+		profile = "Perf Log", profile_tip = "Logs shop parsing and render timings every 5s.",
+		survivability = "Prefer Tank Items",
+		survivability_tip = "Favors HP, armor, magic resist and lifesteal when auto-buying.",
+		max_lives = "Buy Lives First",
+		max_lives_tip = "Buys missing extra lives before spending gold on items.",
+		auto_reroll = "Auto-Reroll",
+		auto_reroll_tip = "Rerolls the shop when spare gold allows and offers are weak.",
+		auto_pin = "Auto-Pin",
+		auto_pin_tip = "Pins wanted or half-crafted items so rerolls keep them.",
+		pinned_badge = "PINNED",
+		save_for = "Save for", life = "Life", advice = "Build Helper", nothing = "Nothing here beats what you have",
+		why_copy = "copy: unique effect won't stack", why_cant = "can't afford", why_have_shard = "shard already owned",
+		why_life = "lives %d/%d", why_tier = "%s tier", recommended = "pick this", plan_title = "Build",
+		worth_price = "worth %s · price %s", socket_short = "into", reroll_chip = "Re-roll the shop · %d",
+		buy_n = "BUY %d", best_buy = "Best buy", also_buy = "Worth buying too", worse_than = "worse than your %s",
+		not_now = "not worth it now", sock_place = "best socket", sock_swap = "replace this one",
+		sock_park = "park it here (inactive)", sock_keep = "keep it in the stash for now",
+		sock_inactive = "backpack: augments off", core = "core item", core_share = "CORE · %d%% OF WINNERS", core_part = "PART OF", win_word = "win", of_winners = "% of winners", wr_caption = "win rate", usually_on = "winners put it here", runs = "%d runs", best_pick = "BEST PICK", guide = "BUILD GUIDE", guide_custom = "Custom RU Guide Panel", guide_custom_tip = "Draws our extra localized build panel to the right of the shop frame.\nTurn this off to avoid a second panel overlapping the game's own guide.", core_items = "CORE ITEMS", situational = "SITUATIONAL", augments_title = "AUGMENTS", souvenirs_title = "SOUVENIRS", skills_title = "SKILL BUILD", games_n = "%d games", all_diff = "all difficulties", no_data = "no replay data yet", win_runs = "win · %d runs", picked_word = "picked", aug_great = "top aug", aug_good = "good aug", aug_weak = "weak aug", aug_curse = "curse",
+		npc_hint = {
+			scroll_dealer = "Random Augment", tubby_melee = "Grow (+25% HP)", tubby_ranged = "Take the gold",
+			ogre_magi = "Reach for the Chest (100-1000 gold)", tonko_caster = "Area of Effect augment",
+			tonko_other = "Cooldown Reduction augment", bashy = "Take the gold", splashy = "Take the gold",
+			zappy_caster = "Spell Amplification augment", zappy_other = "Magic Resistance augment",
+			life_broker = "Don't trade lives", augment_smith = "Fill sockets on an item you won't sell",
+			augment_tuner = "Tune augments onto your main spell", scrappy = "Only scrap an item you've outgrown",
+			ditto = "Duplicate on the item with main-spell augments", doozy = "Augment Amplifier on your best item",
+			egg_keeper = "Take the egg, turn it in after the boss", rubick = "Buy the Tome of Aghanim",
+			souvenir = "Best souvenir: %s (%s tier)",
+		},
+	},
+	ru = {
+		group = "Помощник сборки", enable = "Включить",
+		enable_tip = "Показывает винрейты, гайд, сувениры и подсказки в лавке.\nНужен для авто-закупа бота.",
+		profile = "Лог таймингов", profile_tip = "Пишет в консоль время разбора лавки и отрисовки каждые 5с.",
+		survivability = "Упор в выживаемость",
+		survivability_tip = "Приоритет на HP, броню, резист и вампиризм при авто-закупе.",
+		max_lives = "Сначала жизни",
+		max_lives_tip = "Докупить недостающие жизни до максимума перед покупкой предметов.",
+		auto_reroll = "Авто-реролл",
+		auto_reroll_tip = "Обновляет лавку при хорошем запасе золота и слабых слотах.",
+		auto_pin = "Авто-закреп",
+		auto_pin_tip = "Закрепляет нужные и начатые предметы перед рероллом.",
+		pinned_badge = "ЗАКРЕП",
+		save_for = "Копить на", life = "Жизнь", advice = "Помощник сборки", nothing = "Ничего лучше ваших предметов",
+		why_copy = "копия: эффект не складывается", why_cant = "не хватает", why_have_shard = "шард уже есть",
+		why_life = "жизни %d/%d", why_tier = "ранг %s", recommended = "берите это", plan_title = "Сборка",
+		worth_price = "ценность %s · цена %s", socket_short = "в", reroll_chip = "Обновить лавку · %d",
+		buy_n = "КУПИТЬ %d", best_buy = "Лучшая покупка", also_buy = "Тоже стоит взять", worse_than = "хуже вашего %s",
+		not_now = "сейчас не стоит", sock_place = "лучше сюда", sock_swap = "заменить эту",
+		sock_park = "в запас (не работает)", sock_keep = "пока оставьте в запасе",
+		sock_inactive = "в рюкзаке: примочки выкл.", core = "основной", core_share = "ОСНОВНОЙ · У %d%% ПОБЕДИТЕЛЕЙ", core_part = "ЧАСТЬ", win_word = "побед", of_winners = "% победителей", wr_caption = "% побед", usually_on = "победители ставят сюда", runs = "игр: %d", best_pick = "ЛУЧШИЙ ВЫБОР", guide = "ГАЙД ПО СБОРКЕ", guide_custom = "Свой RU-гайд", guide_custom_tip = "Рисует дополнительную локализованную панель сборки справа от окна магазина.\nВыключи, чтобы не было второй панели поверх гайда игры.", core_items = "ОСНОВНЫЕ ПРЕДМЕТЫ", situational = "ПО СИТУАЦИИ", augments_title = "ПРИМОЧКИ", souvenirs_title = "СУВЕНИРЫ", skills_title = "ПРОКАЧКА", games_n = "игр: %d", all_diff = "все сложности", no_data = "пока нет данных", win_runs = "побед · игр: %d", picked_word = "берут", aug_great = "топ прим.", aug_good = "примочка", aug_weak = "слаб. прим.", aug_curse = "проклятие",
+		npc_hint = {
+			scroll_dealer = "Случайная примочка", tubby_melee = "Рост (+25% здоровья)", tubby_ranged = "Взять золото",
+			ogre_magi = "Открыть шкатулку (100-1000 золота)", tonko_caster = "Примочка на радиус",
+			tonko_other = "Примочка на перезарядку", bashy = "Взять золото", splashy = "Взять золото",
+			zappy_caster = "Примочка на усиление заклинаний", zappy_other = "Примочка на сопротивление магии",
+			life_broker = "Не менять жизни", augment_smith = "Заполнить ячейки предмета, который не продадите",
+			augment_tuner = "Перенастроить примочки на главный навык", scrappy = "Разбирать только ненужный предмет",
+			ditto = "Копировать на предмете с примочками главного навыка", doozy = "Усилитель на лучший предмет",
+			egg_keeper = "Взять яйцо и сдать после босса", rubick = "Купить Tome of Aghanim",
+			souvenir = "Лучший сувенир: %s (ранг %s)",
+		},
+	},
+}
+
+local language_setting = Menu.Find("SettingsHidden", "", "", "", "Main", "Language")
+local language_name = language_setting and language_setting:List()[language_setting:Get() + 1]
+local language_code = language_name and language_name:match("%a+")
+local S = TEXT[language_code] or TEXT.en
+--#endregion
+

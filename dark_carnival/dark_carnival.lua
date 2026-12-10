@@ -1,5 +1,7 @@
 
-local DC_VERSION = "2.5.4"
+local DC_VERSION = "0.1.0-beta"
+-- how the version reads on screen: "0.1.0-beta" -> "0.1 beta"
+local DC_VERSION_LABEL = DC_VERSION:gsub("^(%d+%.%d+)%.0%-", "%1-"):gsub("%-", " ")
 
 local __loaders, __loaded = {}, {}
 local function __require(name)
@@ -13,18 +15,41 @@ local function __require(name)
 	return m
 end
 
+-- Locals up here are visible to every asset and module below: they are all functions nested in
+-- this one chunk. Use that for anything shared instead of globals in Umbrella's environment.
+
+-- Per-callback snapshot of the entity lists. NPCs.GetAll / Entities.GetAll walk every entity in
+-- the game, and one self-play tick used to call them dozens of times. The suite bumps `gen` before
+-- each callback dispatch, so a snapshot never outlives the callback it was taken in.
+-- The returned tables are shared: iterate them, never modify them.
+local __world = {gen = 0, npcs_gen = -1, ents_gen = -1}
+function __world.npcs()
+	if __world.npcs_gen ~= __world.gen then
+		__world.npcs_list, __world.npcs_gen = NPCs.GetAll() or {}, __world.gen
+	end
+	return __world.npcs_list
+end
+function __world.entities()
+	if __world.ents_gen ~= __world.gen then
+		__world.ents_list, __world.ents_gen = Entities.GetAll() or {}, __world.gen
+	end
+	return __world.ents_list
+end
+
+-- Combat Style reader, shared by dc_fight and self-play: the self-play menu swaps in the real
+-- reader once its 'Combat Style' widget exists.
+local DC_COMBAT = {careful = function() return false end}
+
 -- Any hero-side modifier that means "the mode is channeling" — Dota's native IsChannellingAbility
 -- misses Dark Carnival's pseudo-channels (outpost capture / chest / box), which is exactly the case
 -- where re-issuing orders breaks the capture. Loose substring match on purpose.
--- NOTE: a true global on purpose — embedded modules and the main chunk are separate scopes
--- in this file, and module locals are not visible across module boundaries.
 local __pchan = {sig = nil, since = 0}
 
-function __reset_pchan()
+local function __reset_pchan()
 	__pchan.sig, __pchan.since = nil, 0
 end
 
-function __hero_channel_like(hero)
+local function __hero_channel_like(hero)
 	if not hero then return false end
 	-- Native channels are always trustworthy.
 	if NPC.IsChannellingAbility(hero) then __pchan.sig, __pchan.since = nil, 0; return true end
@@ -1943,9 +1968,425 @@ local HERO_PLAN = {
 return HERO_PLAN
 end
 
+__loaders["assets.dc_threat"] = function()
+-- Threat model shared by the fight module and self-play:
+--   1. where each enemy will be: three motion models per unit, and the bot keeps score of how
+--      far off each one was, per unit type, so aiming uses whichever is really closest;
+--   2. how dangerous a spot is: a pressure field from every enemy's reach and threat, at a
+--      moment in the future, plus telegraphed hazard zones (shared.danger_at when nobody else
+--      provides it);
+--   3. where enemies bunch up: packs ("stacks") and whether a pack is still tightening, so big
+--      AoE spells wait for the pack instead of firing into the first three creeps.
+local T = {}
+
+local shared = __require("assets.dc_shared")
+
+T.CFG = {
+	horizon = 0.5,          -- seconds ahead each prediction is checked against reality
+	sample_every = 0.25,    -- per unit, how often a prediction is filed for checking
+	min_samples = 8,        -- a model needs this many checks for its score to count
+	err_ema = 0.12,         -- smoothing of the running error
+	forget_after = 5,       -- drop a unit's record when unseen this long
+	field_falloff = 300,    -- pressure fades to zero this far beyond an enemy's reach
+	hazard_margin = 40,     -- hazard circles count this much bigger than they are
+	cast_hazard_min_r = 150, -- smaller no-target casts are not worth walking around
+	hazard_scan = 1800,     -- only enemies this close to us are checked for wind-ups
+}
+
+local function now() return GameRules.GetGameTime() end
+
+local function dist(ax, ay, bx, by)
+	local dx, dy = ax - bx, ay - by
+	return math.sqrt(dx * dx + dy * dy)
+end
+
+--#region Prediction
+-- "linear": keeps going the way it went. "pursue": runs at its move speed to intercept the nearest
+-- hero of ours, and once in attack range follows that hero step for step (what melee creeps
+-- actually do). "hold": stays put.
+local MODELS = {"linear", "pursue", "hold"}
+
+local units = {} -- entindex -> {seen, next_sample, pending = {{due, x = {model->x}, y = {model->y}}}}
+local scores = {} -- class -> model -> {err, n}
+local heroes_gen, heroes_list = -1, {}
+local hero_motion = {} -- entindex -> {x, y, t, vx, vy}, smoothed like dc_fight's motion()
+
+-- our team's heroes with their velocity, once per callback (the chase targets for "pursue")
+local function our_heroes()
+	if heroes_gen ~= __world.gen then
+		heroes_gen, heroes_list = __world.gen, {}
+		local me = Heroes.GetLocal()
+		if me then
+			local team = Entity.GetTeamNum(me)
+			local t = now()
+			for _, h in ipairs(Heroes.GetAll() or {}) do
+				if Entity.IsAlive(h) and Entity.GetTeamNum(h) == team and not NPC.IsIllusion(h) then
+					local p = Entity.GetAbsOrigin(h)
+					local key = Entity.GetIndex(h)
+					local m = hero_motion[key]
+					if not m or t < m.t or t - m.t >= 0.6 then
+						m = {x = p.x, y = p.y, t = t, vx = 0, vy = 0}
+						hero_motion[key] = m
+					elseif t - m.t > 0.05 then
+						local dt = t - m.t
+						m.vx = m.vx * 0.4 + (p.x - m.x) / dt * 0.6
+						m.vy = m.vy * 0.4 + (p.y - m.y) / dt * 0.6
+						m.x, m.y, m.t = p.x, p.y, t
+					end
+					heroes_list[#heroes_list + 1] = {x = p.x, y = p.y, vx = m.vx, vy = m.vy}
+				end
+			end
+		end
+	end
+	return heroes_list
+end
+
+-- velocity each model predicts for this unit
+local function model_velocity(model, npc, x, y, vx, vy)
+	if model == "linear" then return vx, vy end
+	if model == "hold" then return 0, 0 end
+	local best, target = math.huge, nil
+	for _, h in ipairs(our_heroes()) do
+		local d = dist(x, y, h.x, h.y)
+		if d < best then best, target = d, h end
+	end
+	if not target then return vx, vy end
+	local speed = NPC.GetMoveSpeed(npc) or 0
+	local reach = (NPC.GetAttackRange(npc) or 100) + (NPC.GetHullRadius(npc) or 24)
+	if best <= reach + 20 then
+		-- in reach: it keeps up with its target (standing still when the target does)
+		local hs = math.sqrt(target.vx * target.vx + target.vy * target.vy)
+		if hs <= speed or hs <= 0 then return target.vx, target.vy end
+		return target.vx / hs * speed, target.vy / hs * speed
+	end
+	-- out of reach: run for where the target will be when we get there
+	local lead_t = math.min(best / math.max(speed, 1), 1.0)
+	local ax, ay = target.x + target.vx * lead_t, target.y + target.vy * lead_t
+	local d = dist(x, y, ax, ay)
+	if d <= 1 then return 0, 0 end
+	return (ax - x) / d * speed, (ay - y) / d * speed
+end
+
+local function class_of(npc)
+	return NPC.GetUnitName(npc) or "?"
+end
+
+local function score_of(class, model)
+	local c = scores[class]
+	if not c then
+		c = {}
+		scores[class] = c
+	end
+	local s = c[model]
+	if not s then
+		s = {err = 0, n = 0}
+		c[model] = s
+	end
+	return s
+end
+
+-- the model with the lowest checked error for this class; linear until there is evidence
+local function best_model(class)
+	local pick, pick_err = "linear", math.huge
+	local c = scores[class]
+	if not c then return pick end
+	for _, m in ipairs(MODELS) do
+		local s = c[m]
+		if s and s.n >= T.CFG.min_samples and s.err < pick_err then pick, pick_err = m, s.err end
+	end
+	return pick
+end
+
+-- Called for every enemy the fight module looks at, with its smoothed observed velocity.
+-- Files predictions for later checking, checks the ones that came due, and returns the velocity
+-- of the most accurate model for this unit type (what lead() extrapolates with).
+---@return number vx, number vy, string model
+function T.observe(npc, x, y, vx, vy)
+	local t = now()
+	local key = Entity.GetIndex(npc)
+	local rec = units[key]
+	if not rec or t < rec.seen then -- game time went backwards: a new match
+		rec = {seen = t, next_sample = t, pending = {}}
+		units[key] = rec
+	end
+	rec.seen = t
+	local class = class_of(npc)
+	-- check what came due
+	local keep = {}
+	for _, p in ipairs(rec.pending) do
+		if t >= p.due then
+			if t - p.due < 0.2 then -- only score checks taken close to their due time
+				for _, m in ipairs(MODELS) do
+					local s = score_of(class, m)
+					local e = dist(p.x[m], p.y[m], x, y)
+					s.err = s.n == 0 and e or (s.err + (e - s.err) * T.CFG.err_ema)
+					s.n = s.n + 1
+				end
+			end
+		else
+			keep[#keep + 1] = p
+		end
+	end
+	rec.pending = keep
+	if t >= rec.next_sample and #keep < 4 then
+		rec.next_sample = t + T.CFG.sample_every
+		local h = T.CFG.horizon
+		local p = {due = t + h, x = {}, y = {}}
+		for _, m in ipairs(MODELS) do
+			local mvx, mvy = model_velocity(m, npc, x, y, vx, vy)
+			p.x[m], p.y[m] = x + mvx * h, y + mvy * h
+		end
+		rec.pending[#rec.pending + 1] = p
+	end
+	local m = best_model(class)
+	local bvx, bvy = model_velocity(m, npc, x, y, vx, vy)
+	return bvx, bvy, m
+end
+
+-- drop records of units not seen for a while (call now and then)
+function T.forget_stale()
+	local t = now()
+	for key, rec in pairs(units) do
+		if t - rec.seen > T.CFG.forget_after or t < rec.seen then units[key] = nil end
+	end
+end
+
+function T.forget()
+	units, scores, hero_motion = {}, {}, {}
+end
+
+-- one line per model: average error over every unit type that has enough checks
+---@return string
+function T.report()
+	local parts = {}
+	for _, m in ipairs(MODELS) do
+		local sum, n, picked = 0, 0, 0
+		for class, c in pairs(scores) do
+			local s = c[m]
+			if s and s.n >= T.CFG.min_samples then
+				sum, n = sum + s.err, n + 1
+				if best_model(class) == m then picked = picked + 1 end
+			end
+		end
+		parts[#parts + 1] = n > 0 and string.format("%s %.0fu (best for %d/%d types)", m, sum / n, picked, n)
+			or (m .. " -")
+	end
+	return "prediction error @" .. T.CFG.horizon .. "s: " .. table.concat(parts, ", ")
+end
+--#endregion
+
+--#region Pressure field
+-- Sources are the fight module's unit records: x, y, vx, vy (already the best model's velocity),
+-- plus reach/threat when self-play sized them up (otherwise attack range and weight).
+local function reach_of(u)
+	return u.reach or ((NPC.GetAttackRange(u.npc) or 100) + (u.hull or 24) + 60)
+end
+
+-- Enemy pressure on a spot `t` seconds from now, in the same units as self-play's crowd limit
+-- (engage_limit): every enemy that can hit the spot then adds its threat, fading to zero
+-- field_falloff beyond its reach.
+---@param list table[] fight.enemies() records
+---@return number
+function T.pressure(list, x, y, t)
+	t = t or 0
+	local total, fall = 0, T.CFG.field_falloff
+	for _, u in ipairs(list) do
+		local px, py = u.x + (u.vx or 0) * t, u.y + (u.vy or 0) * t
+		local d = dist(x, y, px, py)
+		local r = reach_of(u)
+		if d <= r + fall then
+			local w = u.threat or u.weight or 1
+			total = total + (d <= r and w or w * (1 - (d - r) / fall))
+		end
+	end
+	return total
+end
+
+-- The least pressured spot `step` away from (x, y), tried in `n` directions, `t` seconds ahead.
+-- `ok(px, py)` can veto spots (walls, hazards). Returns nil when every direction was vetoed.
+---@return number|nil x, number y, number pressure
+function T.calmest(list, x, y, step, t, n, ok)
+	local bx, by, bp
+	n = n or 12
+	for i = 0, n - 1 do
+		local a = i / n * math.pi * 2
+		local px, py = x + math.cos(a) * step, y + math.sin(a) * step
+		if not ok or ok(px, py) then
+			local p = T.pressure(list, px, py, t)
+			if not bp or p < bp then bx, by, bp = px, py, p end
+		end
+	end
+	return bx, by, bp
+end
+--#endregion
+
+--#region Hazards
+-- Telegraphed zones to stay out of: enemies winding up a no-target AoE around themselves, plus
+-- hazard thinkers registered by name. Unknown enemy thinkers are reported once (T.on_unknown)
+-- so their names can be added to THINKERS instead of guessing which ones hurt.
+local THINKERS = {} -- modifier name -> radius
+local hazards, hazards_gen = {}, -1
+local reported = {}
+
+-- set by self-play to its debug log
+T.on_unknown = nil
+
+local function special_radius(ability)
+	local level = math.max(1, Ability.GetLevel(ability))
+	for _, key in ipairs({"radius", "aoe_radius", "area_of_effect", "impact_radius", "damage_radius", "slam_radius"}) do
+		local v = Ability.GetLevelSpecialValueFor(ability, key, level)
+		if v and v > 0 then return v end
+	end
+	return 0
+end
+
+local NO_TARGET = 4
+
+local function rebuild_hazards()
+	hazards_gen, hazards = __world.gen, {}
+	local me = Heroes.GetLocal()
+	if not me then return end
+	local team = Entity.GetTeamNum(me)
+	local mp = Entity.GetAbsOrigin(me)
+	for _, npc in ipairs(__world.npcs()) do
+		if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and Entity.GetTeamNum(npc) ~= team then
+			local p = Entity.GetAbsOrigin(npc)
+			if dist(p.x, p.y, mp.x, mp.y) > T.CFG.hazard_scan then
+				-- far away: can't reach us this tick
+			elseif NPC.GetUnitName(npc) == "npc_dota_thinker" then
+				for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
+					local mn = Modifier.GetName(m) or ""
+					local r = THINKERS[mn]
+					if r then
+						hazards[#hazards + 1] = {x = p.x, y = p.y, r = r}
+					elseif not reported[mn] and mn ~= "" then
+						reported[mn] = true
+						if T.on_unknown then T.on_unknown(mn) end
+					end
+				end
+			else
+				-- winding up a no-target spell: its radius around the caster is about to get hit
+				for i = 0, 8 do
+					local ab = NPC.GetAbilityByIndex(npc, i)
+					if ab and Ability.IsInAbilityPhase(ab) then
+						local flags = Ability.GetBehavior(ab, false) or 0
+						if flags % (NO_TARGET * 2) >= NO_TARGET then
+							local r = special_radius(ab)
+							if r >= T.CFG.cast_hazard_min_r then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+end
+
+-- 1 inside a known hazard zone, 0 outside (the scale shared.danger_at callers expect)
+function T.hazard_at(x, y)
+	if hazards_gen ~= __world.gen then rebuild_hazards() end
+	for _, h in ipairs(hazards) do
+		if dist(x, y, h.x, h.y) <= h.r + T.CFG.hazard_margin then return 1 end
+	end
+	return 0
+end
+
+-- register a thinker modifier as a hazard of radius r (from the names T.on_unknown reported)
+function T.add_thinker(modifier_name, r)
+	THINKERS[modifier_name] = r
+end
+
+-- Self-play reads shared.danger_at in a dozen places, but nothing in this script ever set it
+-- (it was meant to come from a separate dodger script). Fill it unless something else does.
+function T.install()
+	if shared.danger_at == nil then
+		shared.danger_at = T.hazard_at
+		shared.danger_from_threat = true
+	end
+end
+--#endregion
+
+--#region Stacks
+-- Where `list` will be bunched `t` seconds from now: greedy packs of `radius`, best first.
+-- Each pack: {x, y, hits, weight, members}. Candidate centres are every unit and the middle of
+-- everything around it, so a pack is found even when no unit stands in its middle.
+---@return table[]
+function T.stacks(list, radius, t, max_packs)
+	t = t or 0
+	local pts = {}
+	for i, u in ipairs(list) do
+		pts[i] = {u = u, x = u.x + (u.vx or 0) * t, y = u.y + (u.vy or 0) * t, w = u.weight or 1, used = false}
+	end
+	local packs = {}
+	for _ = 1, max_packs or 3 do
+		local best
+		for _, c in ipairs(pts) do
+			if not c.used then
+				-- the unit itself, then the centroid of what surrounds it
+				local sx, sy, n = 0, 0, 0
+				for _, o in ipairs(pts) do
+					if not o.used and dist(c.x, c.y, o.x, o.y) <= radius then sx, sy, n = sx + o.x, sy + o.y, n + 1 end
+				end
+				for _, cand in ipairs({{c.x, c.y}, {sx / n, sy / n}}) do
+					local hits, weight, spread, members = 0, 0, 0, {}
+					for _, o in ipairs(pts) do
+						local d = dist(cand[1], cand[2], o.x, o.y)
+						if not o.used and d <= radius + (o.u.hull or 24) * 0.5 then
+							hits, weight, spread = hits + 1, weight + o.w, spread + d * d
+							members[#members + 1] = o
+						end
+					end
+					-- equal cover: the centre that sits tighter in the pack (more margin for the aim)
+					if not best or weight > best.weight or (weight == best.weight and spread < best.spread) then
+						best = {x = cand[1], y = cand[2], hits = hits, weight = weight, spread = spread, members = members}
+					end
+				end
+			end
+		end
+		if not best or best.hits == 0 then break end
+		local us = {}
+		for _, o in ipairs(best.members) do
+			o.used = true
+			us[#us + 1] = o.u
+		end
+		best.members = us
+		packs[#packs + 1] = best
+	end
+	return packs
+end
+
+-- The unit closest to a pack's centre: where a unit-target AoE (Noxious Plague) should land.
+function T.epicenter(pack)
+	local pick, best = nil, math.huge
+	for _, u in ipairs(pack.members) do
+		local d = dist(u.x, u.y, pack.x, pack.y)
+		if d < best then pick, best = u, d end
+	end
+	return pick
+end
+
+-- Is the pack around (x, y) still tightening? Compares how much of `list` a circle there
+-- covers now with `ahead` seconds from now (on predicted positions).
+---@return number now_hits, number later_hits
+function T.convergence(list, x, y, radius, ahead)
+	local now_h, later_h = 0, 0
+	for _, u in ipairs(list) do
+		local r = radius + (u.hull or 24) * 0.5
+		if dist(x, y, u.x, u.y) <= r then now_h = now_h + 1 end
+		if dist(x, y, u.x + (u.vx or 0) * ahead, u.y + (u.vy or 0) * ahead) <= r then later_h = later_h + 1 end
+	end
+	return now_h, later_h
+end
+--#endregion
+
+return T
+end
+
 __loaders["assets.dc_fight"] = function()
 -- shared Act 2 fight logic: who to hit, where to aim, which item to press
 local fight = {}
+local threat = __require("assets.dc_threat")
+fight.threat = threat
 
 --#region Items
 -- usable items and what each is for; anything missing is passive, a stat switch or a dodger escape
@@ -2188,6 +2629,7 @@ end
 
 function fight.forget()
 	seen = {}
+	threat.forget()
 end
 
 ---@param npc userdata
@@ -2220,6 +2662,8 @@ function fight.enemies(hero, center, radius)
 		if hittable(npc) and name ~= "npc_dota_thinker" and name ~= "npc_dota_crate" and name ~= "npc_dota_vase"
 			and name ~= "npc_dota_cogliacci_impalement_dagger" and name ~= "npc_dota_cogliacci_bounce_ball" then
 			local x, y, vx, vy = motion(npc)
+			local model
+			vx, vy, model = threat.observe(npc, x, y, vx, vy)
 			local oz = Entity.GetAbsOrigin(npc).z
 			local is_hero = NPC.IsHero(npc)
 			-- finale bosses (the automatons, Cogliacci) by name too, in case the flags don't say so
@@ -2232,7 +2676,7 @@ function fight.enemies(hero, center, radius)
 			-- a local server shows units in the dark too, but only visible ones can be targeted
 			out[#out + 1] = {npc = npc, name = name, x = x, y = y, z = oz, vx = vx, vy = vy, hero = is_hero, big = big, hp = hp,
 				weight = weight, hull = NPC.GetHullRadius(npc) or 24, immune = NPC.HasState(npc, MAGIC_IMMUNE),
-				visible = NPC.IsVisible(npc)}
+				visible = NPC.IsVisible(npc), model = model}
 		end
 	end
 	return out
@@ -2577,9 +3021,6 @@ local function hp_in(units, hits_of, hero)
 	return total - attack_damage(hero) * 1.2
 end
 
--- Shared handle to read the menu's Combat Style toggle from code that loads before the menu.
--- The self-play menu block assigns the reader once the 'Combat Style' Combo widget exists.
-DC_COMBAT = {careful = function() return false end} -- global (module closures can't share locals)
 
 -- Real stakes for a precious spell: a boss or an enemy hero in the fight, or a crowd of
 -- creeps that will NOT keel over to the next swing or two. Five creeps at a sliver of
@@ -2636,6 +3077,53 @@ end
 
 local function fighting_range(ctx)
 	return NPC.GetAttackRange(ctx.hero) + NPC.GetAttackRangeBonus(ctx.hero) + 250
+end
+
+-- Stack & Burst: an ultimate or long-cooldown AoE against plain creeps waits for the pack.
+-- It fires once the area holds enough of the fight (STACK.min_hits, or STACK.share of the enemies
+-- around), and never waits longer than STACK.hold_max - after that the old rules decide.
+-- Bosses, enemy heroes and a hurt hero skip the wait, as before.
+fight.STACK = {
+	enabled = true,   -- self-play's "Stack & Burst" switch
+	min_hits = 4,
+	share = 0.6,      -- of the enemies within `near` of us
+	near = 1200,
+	hold_max = 2.5,   -- seconds a ready spell may wait for the pack
+	hurt_hp = 0.40,   -- below this, fire at whatever is there
+}
+local stack_hold = {} -- ability entindex -> {since, last}
+
+-- true: fire now; false: keep it for a tighter pack
+local function stack_ripe(ability, ctx, hits)
+	local S = fight.STACK
+	if not S.enabled or not precious(ability) or ctx.hp < S.hurt_hp then return true end
+	for _, u in ipairs(ctx.units) do
+		if u.big or u.hero then return true end
+	end
+	local hx, hy = origin(ctx.hero)
+	local near = 0
+	for _, u in ipairs(ctx.units) do
+		if dist(hx, hy, u.x, u.y) <= S.near then near = near + 1 end
+	end
+	local key = Entity.GetIndex(ability)
+	local t = GameRules.GetGameTime()
+	local h = stack_hold[key]
+	if hits >= math.max(S.min_hits, math.ceil(near * S.share)) then
+		stack_hold[key] = nil
+		return true
+	end
+	-- a hold only counts while the fight is continuous; a fresh fight starts a fresh wait
+	if not h or t - h.last > 1.0 or t < h.since then
+		h = {since = t, last = t}
+		stack_hold[key] = h
+	end
+	h.last = t
+	if t - h.since >= S.hold_max then
+		stack_hold[key] = nil
+		return true
+	end
+	ctx.stack_waiting = true
+	return false
 end
 
 -- Is this worth a spell at all, given who it lands on?
@@ -2698,7 +3186,7 @@ function fight.cast_spell(ability, ctx)
 			base.kind = "ground"
 		end
 		if base.kind then
-			log("ult fallback:", Ability.GetName(ability), "=>", base.kind)
+			if Log and Log.Write then Log.Write("[DC-Fight] ult fallback: " .. tostring(Ability.GetName(ability)) .. " => " .. base.kind) end
 			info = base
 		end
 	end
@@ -2790,18 +3278,34 @@ function fight.cast_spell(ability, ctx)
 		local score, hits = circle_score(units, hx, hy, info.radius, info.delay)
 		local burn = hp_in(units, function(u) return dist(hx, hy, u.x, u.y) <= info.radius end, hero)
 		if not worth(score, hits, ctx, ability) or not spell_worth(ability, ctx, score, burn) then return false end
+		if not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
 		return true
 	elseif info.kind == "unit" then
 		local u = fight.best_unit(hx, hy, units, math.max(range, 150), info.radius, ctx.focus, true)
+		-- a spreading/splash ult (Noxious Plague...) goes to the middle of the biggest pack in
+		-- reach, not to whatever we happen to be hitting
+		if info.radius > 0 and precious(ability) and not (u and (u.big or u.hero)) then
+			local reach_units = {}
+			for _, o in ipairs(units) do
+				if not o.immune and o.visible ~= false and dist(hx, hy, o.x, o.y) <= math.max(range, 150) + 150 then
+					reach_units[#reach_units + 1] = o
+				end
+			end
+			local pack = threat.stacks(reach_units, info.radius, info.delay, 1)[1]
+			local epi = pack and threat.epicenter(pack)
+			if epi then u = epi end
+		end
 		if not u then return false end
 		local score, burn = u.weight, hp_in({u}, function() return true end, hero)
+		local hits = 1
 		if info.radius > 0 then
-			score = circle_score(units, u.x, u.y, info.radius, 0)
+			score, hits = circle_score(units, u.x, u.y, info.radius, 0)
 			burn = hp_in(units, function(o) return dist(u.x, u.y, o.x, o.y) <= info.radius end, hero)
 		end
 		if not spell_worth(ability, ctx, score, burn) then return false end
+		if info.radius > 0 and not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastTarget(ability, u.npc, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
 		return true
@@ -2812,6 +3316,7 @@ function fight.cast_spell(ability, ctx)
 		local burn = hp_in(units, function(u) return dist(x, y, u.x, u.y) <= radius end, hero)
 		if not single_ok_spell(ability) and not spell_worth(ability, ctx, score, burn) then return false end
 		if single_ok_spell(ability) and not leaves_ult_mana(hero, ability, ctx) then return false end
+		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits) then return false end
 		return cast_point(ability, x, y, ctx)
 	elseif info.kind == "line" then
 		local x, y, score, hits = fight.best_line(hx, hy, units, info.width, info.length, info.speed, info.delay, ctx.focus)
@@ -2820,6 +3325,20 @@ function fight.cast_spell(ability, ctx)
 		return cast_point(ability, x, y, ctx)
 	end
 	return false
+end
+
+-- The ready ultimate / long-cooldown AoE that Stack & Burst gathers a pack for, if any:
+-- returns ability, radius, kind ("around": the pack must form on us; "ground"/"unit": in range).
+function fight.stack_spell(hero)
+	for _, ab in ipairs(fight.hero_spells(hero)) do
+		if precious(ab) and not single_ok_spell(ab) and ready(hero, ab) then
+			local info = fight.spell_info(ab)
+			if info and info.radius > 0 and (info.kind == "around" or info.kind == "ground" or info.kind == "unit") then
+				return ab, info.radius, info.kind, info.range + NPC.GetCastRangeBonus(hero)
+			end
+		end
+	end
+	return nil
 end
 
 -- Never auto-infer these utility/stat-switch/consumable/mobility items when absent from fight.ITEMS
@@ -4009,21 +4528,21 @@ return fight
 end
 
 __loaders["assets.dc_updater"] = function()
--- Auto-update, mirroring the Build Brain updater: check GitHub on start and every hour,
--- download the new script from the matching tag, swap the file on disk, reload the scripts.
--- Layout to push to the repo (see the Dark Carnival update instructions):
---   branch main:  dark_carnival/latest.txt          -> "2.4.0"
---   tag dark-carnival-v2.4.0:  dark_carnival/dark_carnival.lua
--- The repo is intentionally EMPTY until the maintainer links his: the updater is inert then.
+-- Updates from GitHub. The repo publishes a manifest on its main branch and the script on a tag:
+--   main:                      latest.json  {version, tag, file, size, adler32, date, notes = {ru, en}}
+--   tag dark-carnival-v<ver>:  dark_carnival/dark_carnival.lua
+-- tools/release.py writes both and pushes the tag before main, so a manifest never points at a
+-- tag that isn't there yet. Checks run on start and every hour; installing needs a click unless
+-- "Auto-Install Updates" is on. A download is installed only when its size, Adler-32 checksum and
+-- DC_VERSION all match the manifest; the replaced file is kept as .backup for "Roll back".
 local U = {}
 local VERSION = DC_VERSION
 local CONFIG = "dc_updater"
-local SCRIPT_NAMES = {"dark_carnivalv2.4.lua", "dark_carnivalv2.3.lua", "dark_carnival.lua"}
-local REPO = "vovchikscripts/dark-carnival-update"
-local FILE = "dark_carnival/dark_carnival.lua"
-local LATEST = "latest.txt"
-local TAG = "dark-carnival-v"
--- raw + jsdelivr CDNs, same fallback chain as dc_stats
+local SCRIPT_NAMES = {"dark_carnival.lua", "dark_carnivalv2.4.lua", "dark_carnivalv2.3.lua"}
+local REPO = "dntflp/dark-carnival"
+local MANIFEST = "latest.json"
+-- raw first (5 min cache), then the jsDelivr CDNs (cached for hours on a branch, so a stale edge
+-- can only under-report: every mirror is asked and the highest version wins)
 local MIRROR_TPL = {
 	"https://raw.githubusercontent.com/%s/%s/%s",
 	"https://gcore.jsdelivr.net/gh/%s@%s/%s",
@@ -4034,8 +4553,10 @@ local CHECK_ON_START_DELAY = 6
 local CHECK_EVERY = 3600
 local BUMP_BETWEEN = 30
 local NET_TIMEOUT = 12
-local BODY_MIN = 150000
 local ulog = function(fmt, ...) if Log and Log.Write then Log.Write("[DarkCarnival updater] " .. string.format(fmt, ...)) end end
+
+local ok_json, JSON = pcall(__require, "assets.JSON")
+if not ok_json then JSON = nil end
 
 local ru = false
 do
@@ -4045,53 +4566,138 @@ do
 end
 
 local LT = ru and {
-	idle = "проверяю GitHub раз в час",
+	idle = "версия %s · проверяю GitHub раз в час",
 	checking = "проверяю...",
 	latest = "у тебя последняя версия · %s",
-	available = "доступна версия %s",
+	available = "доступна версия %s (у тебя %s)",
 	loading = "скачиваю %s...",
-	done = "обновлено до %s, перезагрузи скрипты",
+	done = "установлена %s, перезагрузи скрипты",
+	rolled = "откат на %s, перезагрузи скрипты",
 	err_net = "GitHub не ответил. Проверь сеть / включи VPN, либо положи файл в скрипты вручную",
-	err_file = "файл пришёл битым, попробуй позже",
+	err_file = "файл пришёл битым (размер или контрольная сумма не совпали), попробуй позже",
 	err_write = "не могу записать файл скрипта",
 	err_path = "скрипт не найден, скачай вручную",
-	unset = "репозиторий не настроен",
+	err_manifest = "не могу прочитать latest.json",
+	no_backup = "нет сохранённой прошлой версии",
 	check = "Проверить", install = "Обновить", reload = "Перезагрузить",
-	github_ok = "обновление до %s установлено",
+	notes_title = "Что нового в %s",
+	notes_none = "Список изменений появится, когда выйдет новая версия",
+	installed = "обновление до %s установлено",
 } or {
-	idle = "checks GitHub every hour",
+	idle = "version %s · checks GitHub every hour",
 	checking = "checking...",
 	latest = "you have the latest version · %s",
-	available = "version %s is available",
+	available = "version %s is available (you have %s)",
 	loading = "downloading %s...",
-	done = "updated to %s, reload scripts",
+	done = "%s installed, reload scripts",
+	rolled = "rolled back to %s, reload scripts",
 	err_net = "GitHub did not answer. Check the network / use a VPN, or drop the file in scripts manually",
-	err_file = "file came broken, try later",
+	err_file = "the file came broken (size or checksum mismatch), try later",
 	err_write = "cannot write the script file",
 	err_path = "script file not found, download it manually",
-	unset = "repository not configured",
+	err_manifest = "cannot read latest.json",
+	no_backup = "no previous version saved",
 	check = "Check", install = "Update", reload = "Reload scripts",
-	github_ok = "update to %s installed",
+	notes_title = "What's new in %s",
+	notes_none = "The change list shows up when a new version is out",
+	installed = "update to %s installed",
 }
 
--- accepts "2.5" and "2.5.0": the repo once published a two-part latest.txt, and the strict
--- three-part pattern silently zeroed it (the updater went quiet = "GitHub did not answer")
-local function vnum(v)
+--#region Versions
+-- SemVer subset: MAJOR.MINOR[.PATCH][-(alpha|beta|rc)[.N]]. A pre-release sorts before its
+-- release (0.1.0-beta < 0.1.0-beta.2 < 0.1.0-rc < 0.1.0). Anything unparsable sorts lowest.
+local PRE_RANK = {alpha = 1, beta = 2, rc = 3}
+
+local function vparse(v)
 	local s = tostring(v or "")
-	local a, b, c = s:match("^(%d+)%.(%d+)%.(%d+)$")
-	if not a then
-		a, b = s:match("^(%d+)%.(%d+)$")
-		c = "0"
-	end
-	if not a then return 0 end
-	return tonumber(a) * 1000000 + tonumber(b) * 1000 + (tonumber(c) or 0)
+	local a, b, rest = s:match("^(%d+)%.(%d+)(.*)$")
+	if not a then return nil end
+	local c = rest:match("^%.(%d+)")
+	if c then rest = rest:sub(#c + 2) end
+	local pre, n = rest:match("^%-(%a+)%.?(%d*)$")
+	if rest ~= "" and not pre then return nil end
+	if pre and not PRE_RANK[pre:lower()] then return nil end
+	return {tonumber(a), tonumber(b), tonumber(c) or 0, pre and PRE_RANK[pre:lower()] or 9, tonumber(n) or 0}
 end
 
+-- -1, 0, 1
+local function vcmp(x, y)
+	local p, q = vparse(x), vparse(y)
+	if not p or not q then return (p and 1 or 0) - (q and 1 or 0) end
+	for i = 1, 5 do
+		if p[i] ~= q[i] then return p[i] < q[i] and -1 or 1 end
+	end
+	return 0
+end
+
+-- "0.1.0-beta" -> "0.1 beta", "1.2.3" -> "1.2.3", "1.0.0-rc.2" -> "1.0 rc 2"
+local function vlabel(v)
+	local p = vparse(v)
+	if not p then return tostring(v or "?") end
+	local s = p[3] == 0 and string.format("%d.%d", p[1], p[2]) or string.format("%d.%d.%d", p[1], p[2], p[3])
+	local pre = tostring(v):match("%-(%a+)")
+	if pre then s = s .. " " .. pre:lower() .. (p[5] > 0 and (" " .. p[5]) or "") end
+	return s
+end
+
+U.vparse, U.vcmp, U.vlabel = vparse, vcmp, vlabel
+--#endregion
+
+--#region Checksum
+-- Adler-32 (zlib.adler32 in tools/release.py): only additions and modulo, so a 1.3 MB script is
+-- summed in a blink. It guards against truncated or corrupted downloads, not against tampering.
+-- 1 KB blocks keep the running sums under 2^31 and the result is built as a float, so it comes
+-- out right whatever integer width the Lua build has.
+local function adler32(s)
+	local a, b = 1, 0
+	local len = #s
+	for i = 1, len, 1024 do
+		local chunk = {s:byte(i, math.min(i + 1023, len))}
+		for j = 1, #chunk do
+			a = a + chunk[j]
+			b = b + a
+		end
+		a, b = a % 65521, b % 65521
+	end
+	return b * 65536.0 + a
+end
+U.adler32 = adler32
+--#endregion
+
+--#region Files
 local function mirrors()
 	local list = {}
 	if REPO == "" then return list end
 	for _, tpl in ipairs(MIRROR_TPL) do list[#list + 1] = tpl:format(REPO, "%s", "%s") end
 	return list
+end
+
+local function http_get(url, tag, done)
+	local sent
+	local ok = pcall(function()
+		sent = HTTP.Request("GET", url, {timeout = NET_TIMEOUT}, function(res)
+			local code = tonumber(res and res.code) or 0
+			done(code, code == 200 and type(res.response) == "string" and res.response or nil)
+		end, tag)
+	end)
+	if ok and sent ~= false then return true end
+	-- the lowercase builder transport (the newer Umbrella HTTP API), when the old one can't dispatch
+	if type(http) == "table" and type(http.request) == "function" then
+		local dispatched = false
+		local ok2 = pcall(function()
+			local bld = http.request(url)
+			if type(bld) == "table" and type(bld.send) == "function" then
+				if bld.timeout then pcall(bld.timeout, bld, NET_TIMEOUT) end
+				bld:send(function(status, body)
+					local code = tonumber(status) or 0
+					done(code, code == 200 and type(body) == "string" and body or nil)
+				end)
+				dispatched = true
+			end
+		end)
+		if ok2 and dispatched then return true end
+	end
+	return false
 end
 
 -- one shot per mirror, starting from the last one that worked (persisted in Config)
@@ -4100,29 +4706,27 @@ local function mirror_get(ref, file, check, done)
 	if #list == 0 then done(nil) return end
 	local start = Config.ReadInt(CONFIG, "mirror", 1)
 	if not list[start] then start = 1 end
-	local tried = {}
 	local function attempt(k)
+		if k >= #list then done(nil) return end
 		local idx = ((start - 1 + k) % #list) + 1
-		if tried[idx] then done(nil) return end
-		tried[idx] = true
-		local sent = HTTP.Request("GET", string.format(list[idx], ref, file), {timeout = NET_TIMEOUT}, function(res)
-			local body = tonumber(res and res.code) == 200 and type(res.response) == "string" and res.response or nil
-			if not body or not check(body) then
-				if k + 1 < #list then attempt(k + 1) else done(nil) end
-				return
-			end
+		local sent = http_get(string.format(list[idx], ref, file), "dc_updater", function(_, body)
+			if not body or not check(body) then attempt(k + 1) return end
 			Config.WriteInt(CONFIG, "mirror", idx)
 			done(body)
-		end, "dc_updater")
-		if sent == false then
-			if k + 1 < #list then attempt(k + 1) else done(nil) end
-		end
+		end)
+		if not sent then attempt(k + 1) end
 	end
 	attempt(0)
 end
 
+local function own_pattern(v)
+	return 'DC_VERSION%s*=%s*"' .. v:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0") .. '"'
+end
+
+-- the file this very build was loaded from: a candidate only counts when it carries this build's
+-- DC_VERSION, so an older copy or another script that shares a name is never overwritten
 local function file_path()
-	if U.path then return U.path or nil end
+	if U.path ~= nil then return U.path or nil end
 	local list = {}
 	local ok_i, info = pcall(function()
 		if type(debug) ~= "table" or not debug.getinfo then return nil end
@@ -4137,8 +4741,7 @@ local function file_path()
 	local ok_dir, raw_dir = pcall(function()
 		return (Engine and Engine.GetCheatDirectory and Engine.GetCheatDirectory()) or ""
 	end)
-	local dir = (ok_dir and type(raw_dir) == "string") and raw_dir or ""
-	dir = dir:gsub("[\\/]$", "")
+	local dir = ((ok_dir and type(raw_dir) == "string") and raw_dir or ""):gsub("[\\/]$", "")
 	if dir ~= "" then
 		for _, n in ipairs(SCRIPT_NAMES) do
 			list[#list + 1] = dir .. "\\scripts\\" .. n
@@ -4148,12 +4751,16 @@ local function file_path()
 	list[#list + 1] = "scripts/dark_carnival.lua"
 	list[#list + 1] = "dark_carnival.lua"
 	U.path = false
+	local own = own_pattern(VERSION)
 	for _, p in ipairs(list) do
 		local ok_f, f = pcall(io.open, p, "rb")
 		if ok_f and f then
+			local head = f:read(4096) or ""
 			f:close()
-			U.path = p
-			break
+			if head:match(own) then
+				U.path = p
+				break
+			end
 		end
 	end
 	return U.path or nil
@@ -4175,174 +4782,156 @@ local function read_all(path)
 	return t
 end
 
-local function valid_body(body, want)
-	if #body < BODY_MIN then return false end
-	if body:match('DC_VERSION%s*=%s*"([%d%.]+)"') ~= want then return false end
-	if not body:match("return suite%s*$") then return false end
-	return true
+-- write next to the target, then swap, so a failed write never leaves half a script behind
+local function replace(path, body)
+	local tmp = path .. ".tmp"
+	if not save(tmp, body) then return false end
+	pcall(os.remove, path)
+	local okr, moved = pcall(os.rename, tmp, path)
+	if okr and moved then return true end
+	local ok = save(path, body)
+	pcall(os.remove, tmp)
+	return ok
 end
 
-U.state, U.err, U.latest = "idle", nil, nil
+local function body_version(body)
+	return body:match('DC_VERSION%s*=%s*"([^"]+)"')
+end
+
+local function valid_body(body, m)
+	if not body:match("return suite%s*$") then return false end
+	if body_version(body) ~= m.version then return false end
+	if m.size and #body ~= m.size then return false end
+	if m.adler32 and adler32(body) ~= m.adler32 then return false end
+	return true
+end
+--#endregion
+
+--#region Manifest
+local function decode(text)
+	if not JSON or type(text) ~= "string" then return nil end
+	local ok, data = pcall(JSON.decode, JSON, text)
+	if ok and type(data) == "table" then return data end
+	return nil
+end
+
+-- the manifest fields we rely on, checked; nil when it is not a usable manifest
+local function read_manifest(data)
+	if type(data) ~= "table" or not vparse(data.version) then return nil end
+	local m = {
+		version = data.version,
+		tag = type(data.tag) == "string" and data.tag or ("dark-carnival-v" .. data.version),
+		file = type(data.file) == "string" and data.file or "dark_carnival/dark_carnival.lua",
+		size = tonumber(data.size),
+		adler32 = tonumber(data.adler32),
+		date = type(data.date) == "string" and data.date or nil,
+		notes = {},
+	}
+	if not (m.size and m.adler32) then return nil end
+	local notes = type(data.notes) == "table" and (data.notes[ru and "ru" or "en"] or data.notes.en or data.notes.ru)
+	if type(notes) == "table" then
+		for _, line in ipairs(notes) do
+			if type(line) == "string" then m.notes[#m.notes + 1] = line end
+		end
+	end
+	return m
+end
+
+-- the last manifest seen is kept, so "available" and its notes survive a restart offline
+local function remember(m, raw)
+	U.manifest = m
+	pcall(Config.WriteString, CONFIG, "manifest", raw)
+end
+
+local function recall()
+	local m = read_manifest(decode(Config.ReadString(CONFIG, "manifest", "")))
+	if m then U.manifest = m end
+end
+--#endregion
+
+U.state, U.err, U.manifest = "idle", nil, nil
 U.path, U.next_check, U.loaded, U.first, U.reload_at = nil, 0, false, true, nil
 U.ui = nil
+
+local function newer()
+	return U.manifest and vcmp(U.manifest.version, VERSION) > 0
+end
 
 function U.auto_on()
 	if U.ui and U.ui.auto and U.ui.auto.Get then
 		local ok, v = pcall(U.ui.auto.Get, U.ui.auto)
 		if ok and v ~= nil then return v and true or false end
 	end
-	return true
+	return false
 end
 
--- Version probe: latest.txt lives on a BRANCH ref, and jsdelivr edge nodes can serve a stale
--- (older but VALID) copy for hours after a publish (observed: gcore/cdn kept serving "2.4.3" while
--- main already said "2.5.1"). A plain first-success chain then reports "you have the latest version"
--- forever. Fix: query EVERY mirror and keep the HIGHEST valid version (a stale mirror can only
--- under-report). The heavy script download stays on the immutable tag + first-success chain.
+-- Asks every mirror in turn (parallel requests on one HTTP tag lose their callbacks in Umbrella)
+-- and keeps the highest version any of them reports.
 function U.check(manual)
 	if U.state == "checking" or U.state == "loading" or U.state == "done" then return end
-	if REPO == "" then U.state, U.err = "error", "unset"; U.render() return end
-	U.state, U.err = "checking", nil
-	U.err_codes = nil
-	U.fail_codes = {}
-	U.render()
 	local list = mirrors()
-	if #list == 0 then U.state, U.err = manual and "error" or "idle", "err_net"; U.render() return end
-
-	-- Sequential probe of EVERY mirror instead of four parallel requests on one "dc_updater" tag:
-	-- the parallel design depended on ALL FOUR callbacks firing, but Umbrella's HTTP layer dispatches
-	-- same-tag callbacks to the latest registration, so responses were swallowed and the check never
-	-- completed (or only fell through the os.clock deadline with best = nil) = "GitHub не ответил"
-	-- on every single poll. The dc-build-brain stats loader uses the sequential same-tag chain and
-	-- demonstrably works — mirror it. Highest valid version wins (stale edges under-report, fine).
-	local best, finalized = nil, false
+	if #list == 0 then U.state, U.err = "error", "err_net"; U.render() return end
+	if not JSON then U.state, U.err = "error", "err_manifest"; U.render() return end
+	U.state, U.err, U.err_codes = "checking", nil, nil
+	U.render()
+	local best, best_raw, fails, finished = nil, nil, {}, false
 	local idx = 0
-	local cur_done = {}
-	local next_attempt -- forward declaration: advance() references it before its definition below
+	local step
 
 	local function finish()
-		if finalized then return end
-		finalized = true
-		U.check_deadline = nil
-		U.check_finish = nil
-		if Log and Log.Write and U.fail_codes and #U.fail_codes > 0 then
-			Log.Write("[Updater] mirrors: " .. table.concat(U.fail_codes, ",") .. (best and (" | best=" .. best) or " | ALL FAILED"))
-		end
-		local want = best
-		if not want then
-			-- No mirror answered (edge failures / filtered or DPI-throttled network). If a previous check
-			-- had already spotted a newer build, install it instead of showing a dead-end error;
-			-- auto-polls stay silent otherwise (no fake error toast every hour).
-			local cached = ""
-			if Config and Config.ReadString then cached = Config.ReadString(CONFIG, "upd_latest", "") or "" end
-			if vnum(cached) > vnum(VERSION) then
-				pcall(Config.WriteInt, CONFIG, "upd_fail", 0)
-				U.latest, U.state = cached, "available"
-				U.render()
-				if U.auto_on() then U.install() end
-				return
-			end
-			-- Backoff: after consecutive dead-network checks, auto-polls wait 10/20/30 minutes
-			-- instead of hammering a broken route every BUMP_BETWEEN seconds.
-			local fails = 0
-			if Config and Config.ReadInt then fails = Config.ReadInt(CONFIG, "upd_fail", 0) or 0 end
-			fails = fails + 1
-			pcall(Config.WriteInt, CONFIG, "upd_fail", fails)
-			U.next_check = os.time() + math.min(600 * fails, 1800)
+		if finished then return end
+		finished = true
+		U.check_deadline, U.check_finish = nil, nil
+		if #fails > 0 then ulog("mirrors: %s | best=%s", table.concat(fails, ","), best and best.version or "none") end
+		if not best then
+			-- nothing answered: back off 10/20/30 min on auto checks, keep what we knew before
+			local n = (Config.ReadInt(CONFIG, "fail", 0) or 0) + 1
+			pcall(Config.WriteInt, CONFIG, "fail", n)
+			U.next_check = os.time() + math.min(600 * n, 1800)
 			if manual then
-				U.err_codes = table.concat(U.fail_codes or {}, ",")
+				U.err_codes = table.concat(fails, ",")
 				U.state, U.err = "error", "err_net"
 			else
-				U.state, U.err = "idle", nil
+				U.state = newer() and "available" or "idle"
 			end
 			U.render()
 			return
 		end
-		pcall(Config.WriteInt, CONFIG, "upd_fail", 0)
-		pcall(Config.WriteInt, CONFIG, "upd_checked", os.time())
-		pcall(Config.WriteString, CONFIG, "upd_latest", want)
-		pcall(Config.WriteInt, CONFIG, "upd_mirror", U.win_mirror or 1)
-		U.latest = want
-		if vnum(want) <= vnum(VERSION) then
-			U.state = "latest"
-			U.render()
-			return
-		end
-		U.state = "available"
+		pcall(Config.WriteInt, CONFIG, "fail", 0)
+		pcall(Config.WriteInt, CONFIG, "checked", os.time())
+		remember(best, best_raw)
+		U.state = newer() and "available" or "latest"
 		U.render()
-		if U.auto_on() then U.install() end
+		if U.state == "available" and U.auto_on() then U.install() end
 	end
 
-	local function advance(cur, fn)
-		if cur_done[cur] then return end
-		cur_done[cur] = true
-		fn()
-		next_attempt()
-	end
-
-	local function report(cur, code, body)
-		advance(cur, function()
-			local trimmed = body and body:gsub("^%s+", ""):gsub("%s+$", "") or nil
-			local want = trimmed and trimmed:match("^(%d+%.%d+%.?%d*)$")
-			if want then
-				if not best or vnum(want) > vnum(best) then
-					best = want
-					U.win_mirror = cur
-					pcall(Config.WriteInt, CONFIG, "upd_mirror", cur)
-				end
-			else
-				U.fail_codes[#U.fail_codes + 1] = string.format("%d:%s", cur, tostring(code))
-			end
-		end)
-	end
-
-	next_attempt = function()
+	step = function()
 		idx = idx + 1
 		if idx > #list then finish() return end
-		local cur = idx
-		local url = string.format(list[cur], "main", LATEST)
-		-- primary transport: HTTP.Request (same contract the dc-build-brain stats loader uses)
-		local sent
-		local ok = pcall(function()
-			sent = HTTP.Request("GET", url, {timeout = NET_TIMEOUT}, function(res)
-				local code = tonumber(res and res.code) or 0
-				local body = code == 200 and type(res.response) == "string" and res.response or nil
-				report(cur, code, body)
-			end, "dc_updater_check")
-		end)
-		if ok and sent ~= false then return end
-		-- primary could not even dispatch (error / returned false): try the lowercase builder transport
-		-- (documented as the modern Umbrella HTTP API). If it also does not exist, count a send failure.
-		if type(http) == "table" and type(http.request) == "function" then
-			local dispatched = false
-			local ok2 = pcall(function()
-				local bld = http.request(url)
-				if type(bld) == "table" and type(bld.send) == "function" then
-					if bld.timeout then pcall(bld.timeout, bld, NET_TIMEOUT) end
-					bld:send(function(status, resp_body, success)
-						local code = tonumber(status) or 0
-						local body = code == 200 and type(resp_body) == "string" and resp_body or nil
-						report(cur, code, body)
-					end)
-					dispatched = true
-				end
-			end)
-			if ok2 and dispatched then return end
+		local cur, answered = idx, false
+		local function got(code, body)
+			if answered then return end
+			answered = true
+			local m = body and read_manifest(decode(body))
+			if m then
+				if not best or vcmp(m.version, best.version) > 0 then best, best_raw = m, body end
+			else
+				fails[#fails + 1] = string.format("%d:%s", cur, body and "json" or tostring(code))
+			end
+			step()
 		end
-		advance(cur, function()
-			U.fail_codes[#U.fail_codes + 1] = string.format("%d:send", cur)
-		end)
+		if not http_get(string.format(list[cur], "main", MANIFEST), "dc_updater_check", got) then got("send", nil) end
 	end
 
-	next_attempt()
-	-- the deadline only needs to cover the full sequential chain (NET_TIMEOUT per mirror + slack)
+	step()
+	-- a mirror that never calls back must not hang the check: finish on a deadline
 	U.check_deadline = os.clock() + NET_TIMEOUT * #list + 10
 	U.check_finish = finish
 end
+
 function U.install()
-	local want = U.latest
-	if not want or vnum(want) <= vnum(VERSION) then return end
-	if U.state == "loading" or U.state == "done" then return end
+	local m = U.manifest
+	if not newer() or U.state == "loading" or U.state == "done" then return end
 	local path = file_path()
 	if not path then
 		U.state, U.err = "error", "err_path"
@@ -4351,7 +4940,7 @@ function U.install()
 	end
 	U.state, U.err = "loading", nil
 	U.render()
-	mirror_get(TAG .. want, FILE, function(body) return valid_body(body, want) end, function(body)
+	mirror_get(m.tag, m.file, function(body) return valid_body(body, m) end, function(body)
 		if not body then
 			U.state, U.err = "error", "err_file"
 			U.render()
@@ -4359,34 +4948,45 @@ function U.install()
 		end
 		local old = read_all(path)
 		if old then pcall(save, path .. ".backup", old) end
-		local tmp = path .. ".tmp"
-		if not save(tmp, body) then
+		if not replace(path, body) then
 			U.state, U.err = "error", "err_write"
 			U.render()
 			return
 		end
-		pcall(os.remove, path)
-		local okr, moved = pcall(os.rename, tmp, path)
-		if not okr or not moved then
-			if not save(path, body) then
-				pcall(os.remove, tmp)
-				U.state, U.err = "error", "err_write"
-				U.render()
-				return
-			end
-			pcall(os.remove, tmp)
-		end
-		U.state = "done"
-		ulog(LT.github_ok, want)
+		U.state, U.done_version = "done", m.version
+		ulog(LT.installed, m.version)
 		U.render()
 	end)
+end
+
+-- swap the script with its .backup (so a second roll back returns to where we were)
+function U.rollback()
+	if U.state == "loading" or U.state == "checking" then return end
+	local path = file_path()
+	local backup = path and read_all(path .. ".backup")
+	local bv = backup and body_version(backup)
+	if not path or not bv or not backup:match("return suite%s*$") then
+		U.state, U.err = "error", "no_backup"
+		U.render()
+		return
+	end
+	local cur = read_all(path)
+	if not replace(path, backup) then
+		U.state, U.err = "error", "err_write"
+		U.render()
+		return
+	end
+	if cur then pcall(save, path .. ".backup", cur) end
+	U.state, U.done_version, U.rolled = "done", bv, true
+	ulog("rolled back to %s", bv)
+	U.render()
 end
 
 function U.action()
 	local st = U.state
 	if st == "checking" or st == "loading" then return nil end
 	if st == "done" then return "reload" end
-	if U.latest and vnum(U.latest) > vnum(VERSION) and U.err ~= "err_path" then return "install" end
+	if newer() and U.err ~= "err_path" then return "install" end
 	return "check"
 end
 
@@ -4412,46 +5012,66 @@ function U.tick()
 	U.next_check = t + BUMP_BETWEEN
 	if not U.loaded then
 		U.loaded = true
-		local v = Config.ReadString(CONFIG, "upd_latest", "")
-		if vnum(v) > vnum(VERSION) then
-			U.latest, U.state = v, "available"
+		recall()
+		if newer() then
+			U.state = "available"
 			U.render()
 			if U.auto_on() then U.install() end
+		else
+			U.render()
 		end
 	end
-	if not U.first and os.time() - Config.ReadInt(CONFIG, "upd_checked", 0) < CHECK_EVERY then return end
+	if not U.first and os.time() - Config.ReadInt(CONFIG, "checked", 0) < CHECK_EVERY then return end
 	U.first = false
 	U.check(false)
+end
+
+-- the notes of the version on offer (or of this one, when up to date and the manifest matches)
+local function notes_text()
+	local m = U.manifest
+	if not m or #m.notes == 0 or vcmp(m.version, VERSION) < 0 then return LT.notes_none end
+	local lines = {string.format(LT.notes_title, vlabel(m.version)) .. (m.date and (" · " .. m.date) or "")}
+	for _, l in ipairs(m.notes) do lines[#lines + 1] = "• " .. l end
+	return table.concat(lines, "\n")
 end
 
 function U.render()
 	if not U.ui then return end
 	local st, err = U.state, U.err
+	local have = vlabel(VERSION)
+	local offer = U.manifest and vlabel(U.manifest.version) or "?"
 	local text, btn
 	if st == "error" then
 		text = LT[err or "err_net"]
 		if U.err_codes and U.err_codes ~= "" then text = text .. ((ru and " · коды: " or " · codes: ") .. U.err_codes) end
-		if U.latest then text = text .. ((ru and " · доступна " or " · available ") .. U.latest) end
-		btn = LT.check
-	elseif st == "available" or st == "loading" or st == "done" then
-		text = string.format(LT[st], U.latest or "?")
-		btn = st == "available" and LT.install or (st == "done" and LT.reload or nil)
+		if newer() then text = text .. ((ru and " · доступна " or " · available ") .. offer) end
+		btn = newer() and LT.install or LT.check
+	elseif st == "available" then
+		text, btn = string.format(LT.available, offer, have), LT.install
+	elseif st == "loading" then
+		text, btn = string.format(LT.loading, offer), nil
+	elseif st == "done" then
+		text, btn = string.format(U.rolled and LT.rolled or LT.done, vlabel(U.done_version)), LT.reload
 	elseif st == "latest" then
-		text, btn = string.format(LT.latest, VERSION), LT.check
-	elseif st == "idle" and REPO == "" then
-		text, btn = LT.unset, LT.check
+		text, btn = string.format(LT.latest, have), LT.check
 	elseif st == "checking" then
 		text, btn = LT.checking, nil
 	else
-		text, btn = LT[st] or LT.idle, LT.check
+		text, btn = string.format(LT.idle, have), LT.check
 	end
-	if U.ui.status and text ~= U.ui.shown_text then
-		U.ui.shown_text = text
-		pcall(U.ui.status.ForceLocalization, U.ui.status, text)
+	local ui = U.ui
+	if ui.status and text ~= ui.shown_text then
+		ui.shown_text = text
+		pcall(ui.status.ForceLocalization, ui.status, text)
 	end
-	if U.ui.button and btn and btn ~= U.ui.shown_btn then
-		U.ui.shown_btn = btn
-		pcall(U.ui.button.ForceLocalization, U.ui.button, btn)
+	if ui.button and btn and btn ~= ui.shown_btn then
+		ui.shown_btn = btn
+		pcall(ui.button.ForceLocalization, ui.button, btn)
+	end
+	local notes = notes_text()
+	if ui.notes and notes ~= ui.shown_notes then
+		ui.shown_notes = notes
+		pcall(ui.notes.ToolTip, ui.notes, notes)
 	end
 end
 
@@ -4923,7 +5543,19 @@ end
 
 local __modules = {}
 
-__modules[#__modules + 1] = {"selfplay", (function()
+-- Each module loads on its own: one that fails (a missing dependency, a renamed API) is
+-- logged and left out, instead of taking the whole script down with it.
+local function __add_module(name, build)
+	local ok, m = pcall(build)
+	if ok and type(m) == "table" then
+		__modules[#__modules + 1] = {name, m}
+	else
+		local why = ok and ("returned " .. type(m)) or tostring(m)
+		if Log and Log.Write then Log.Write("[DarkCarnival] Module '" .. name .. "' failed to load and is disabled: " .. why) end
+	end
+end
+
+__add_module("selfplay", function()
 -- Act 2 self-play: plays the run on its own. Fights with the shared fight module (dc_fight), levels
 -- spells, works the airlock list (event NPCs, door prize, shop, chest, plates) and heads backstage
 -- when told to. NPC choices come from the Build Helper (dc_build publishes its pick).
@@ -4935,6 +5567,7 @@ local HERO_PLAN = __require("assets.dc_hero_plan")
 local STATS = __require("assets.dc_stats")
 local PAGES = __require("assets.dc_menu")
 local shared = __require("assets.dc_shared")
+local threat = fight.threat
 
 --#region Text
 local TEXT = {
@@ -4956,6 +5589,10 @@ local TEXT = {
 		sideshows = "Minigames", sideshows_tip = "Walks into bonus stages and steps on start buttons.\nSelf-Play does not play: Globe, Tightrope, Cannonball, Unicycle and Mystery Boxes are all played by Umbrella's built-in auto-play; the bot only walks in and waits out the round. Brawl is fought automatically.",
 	spotlight = "Boss Spotlight", spotlight_tip = "Moves into Puppet King's safe ring when it spawns far away.",
 		boss_coins = "Boss Coins", boss_coins_tip = "Collects coins dropped during boss phases and after the kill.",
+		gather_phase = {pull = "pulling", collapse = "closing in"},
+		stack = "Stack & Burst", stack_tip = "Saves the ultimate and other big AoE spells for a tight pack of creeps instead of the first few.\nPulls chasing melee creeps together (a short run, then a stop) and fires into the middle of the pack.\nBosses and enemy heroes still get the spell right away.",
+		harvest = "Clear Before Exit", harvest_tip = "When the exit opens, finishes off nearby mobs and picks up loot before heading backstage.\nLeaves right away on low HP, a big crowd, R'shan, or when the whole team is already waiting.",
+		harvest_time = "Clear Time Limit", harvest_time_tip = "Max seconds to spend clearing after the exit opens. 0 = rush out immediately (old behaviour).",
 		items = "Use Items", items_tip = "Activates combat and heal items. Keeps BKB and Manta for Dodger.",
 		status = "Status Pill", status_tip = "Shows current bot action at the top of the screen.",
 		dodge_yield = "Dodger Delay",
@@ -4986,7 +5623,7 @@ local TEXT = {
 			off = "paused", idle = "waiting", barrier = "waiting at barrier", fight = "fighting", approach = "closing in", hunt = "roaming", talk = "NPC: %s",
 			shop = "shopping", plate = "ready", plate_go = "to plate", backstage = "to backstage", explore = "advancing",
 			leaving = "leaving in %ds",
-			chest = "opening chest", dead = "dead", pickup = "looting", paused = "paused (combo)", optional = "task: %s", sideshow = "minigame: %s", retreat = "retreating", hold = "holding", reposition = "positioning", spotlight = "to spotlight", spotlight_in = "in spotlight", dodge = "dodging", dodge_ext = "dodging", dodge_manual = "manual", to_exit = "to exit", pull = "pulling", cornered = "fighting out", kite = "kiting", breakout = "breaking out", evade = "evading",
+			chest = "opening chest", dead = "dead", pickup = "looting", paused = "paused (combo)", optional = "task: %s", sideshow = "minigame: %s", retreat = "retreating", gather = "stacking: %s", hold = "holding", reposition = "positioning", spotlight = "to spotlight", spotlight_in = "in spotlight", dodge = "dodging", dodge_ext = "dodging", dodge_manual = "manual", to_exit = "to exit", pull = "pulling", cornered = "fighting out", kite = "kiting", breakout = "breaking out", evade = "evading",
 		},
 	},
 	ru = {
@@ -5007,6 +5644,10 @@ local TEXT = {
 		sideshows = "Мини-игры", sideshows_tip = "Заходит на мини-игры и встаёт на стартовые кнопки.\nСам не играет: шары, канат, пушка, велик и шкатулки — встроенная автоигра Umbrella, бот только подходит и ждёт конца. Арену держит сам.",
 	spotlight = "Прожектор босса", spotlight_tip = "Заводит героя в безопасный круг Короля кукол, если он далеко.",
 		boss_coins = "Монеты с босса", boss_coins_tip = "Собирает монеты на фазах босса и сразу после его убийства.",
+		gather_phase = {pull = "отбег", collapse = "сбор"},
+		stack = "Стак и ульт", stack_tip = "Бережёт ульт и другие большие AoE-скиллы для плотного стака крипов, а не для первых двух-трёх.\nСтягивает бегущих за героем милишников в кучу (короткий отбег, потом стоп) и бьёт в центр стака.\nПо боссам и героям скилл летит сразу, как раньше.",
+		harvest = "Дочищать перед выходом", harvest_tip = "Когда выход открылся, добивает мобов рядом и собирает лут, а потом идёт за кулисы.\nУходит сразу при низком HP, толпе, R'shan или если вся тима уже ждёт у выхода.",
+		harvest_time = "Лимит дочистки", harvest_time_tip = "Сколько максимум секунд дочищать после открытия выхода. 0 — бежать сразу (как раньше).",
 		items = "Предметы", items_tip = "Нажимает боевые и хил-предметы. BKB и Manta оставляет доджеру.",
 		status = "Статус на экране", status_tip = "Компактная строка с текущим действием бота сверху экрана.",
 		dodge_yield = "Задержка под доджер",
@@ -5037,7 +5678,7 @@ local TEXT = {
 			off = "пауза", idle = "ждёт", barrier = "ждёт у барьера", fight = "бой", approach = "сближается", hunt = "ищет мобов", talk = "NPC: %s",
 			shop = "в лавке", plate = "готов", plate_go = "к плите", backstage = "за кулисы", explore = "проходит вперёд",
 			leaving = "выход через %dс",
-			chest = "сундук", dead = "мёртв", pickup = "лутает", paused = "пауза (комбо)", optional = "задание: %s", sideshow = "мини-игра: %s", retreat = "отходит", hold = "держит точку", reposition = "позиция", spotlight = "в прожектор", spotlight_in = "в прожекторе", dodge = "уклонение", dodge_ext = "уклонение", dodge_manual = "вручную", to_exit = "к выходу", pull = "кайт пачки", cornered = "отбивается", kite = "кайтит", breakout = "выходит из толпы", evade = "отбегает",
+			chest = "сундук", dead = "мёртв", pickup = "лутает", paused = "пауза (комбо)", optional = "задание: %s", sideshow = "мини-игра: %s", retreat = "отходит", gather = "стак: %s", hold = "держит точку", reposition = "позиция", spotlight = "в прожектор", spotlight_in = "в прожекторе", dodge = "уклонение", dodge_ext = "уклонение", dodge_manual = "вручную", to_exit = "к выходу", pull = "кайт пачки", cornered = "отбивается", kite = "кайтит", breakout = "выходит из толпы", evade = "отбегает",
 		},
 	},
 }
@@ -5083,6 +5724,12 @@ do
 	ui.sideshows = switch(tasks, "Sideshows", true, "\u{f630}", S.sideshows, S.sideshows_tip)
 	ui.spotlight = switch(tasks, "Boss Spotlight", true, "\u{f185}", S.spotlight, S.spotlight_tip)
 	ui.boss_coins = switch(tasks, "Loot Boss Coins", true, "\u{f51e}", S.boss_coins, S.boss_coins_tip)
+	ui.stack = switch(tasks, "Stack & Burst", true, "\u{f1e0}", S.stack, S.stack_tip)
+	ui.harvest = switch(tasks, "Clear Before Exit", true, "\u{f1b8}", S.harvest, S.harvest_tip)
+	ui.harvest_time = tasks:Find("Clear Time Limit") or tasks:Slider("Clear Time Limit", 0, 45, 18, "%ds")
+	ui.harvest_time:Icon("\u{f017}")
+	ui.harvest_time:ForceLocalization(S.harvest_time)
+	ui.harvest_time:ToolTip(S.harvest_time_tip)
 	-- dynamic reader for code that runs before the menu is (precious_ok lives earlier in the file)
 	DC_COMBAT.careful = function() return ui.fight_style == nil or ui.fight_style:Get() == 0 end
 
@@ -5146,6 +5793,50 @@ local function now()
 	return GameRules.GetGameTime()
 end
 
+-- Tunables of the stage-exit logic in one place (seconds, Hammer units, HP as a 0..1 fraction).
+-- Values are the ones the code used inline before; change them here, not at the call sites.
+local TUNE = {
+	-- post-gate clear & loot (sready.post_gate_harvest); its time cap is the "Clear Time Limit" slider
+	harvest = {
+		hp_stop = 0.40,         -- below this HP stop clearing and leave
+		team_wait = 6,          -- everyone else on the exit plate this long -> leave
+		clock_margin = 8,       -- a running clock must still cover the walk out plus this
+		enemy_radius = 1300,    -- mobs fought around the hero...
+		enemy_exit_leash = 3200, -- ...unless they are farther than this from the exit
+		crowd_mult = 1.5,       -- crowd weight > engage_limit * this -> leave
+		crowd_mult_hurt = 1.0,  -- the same under 60% HP
+		loot_radius = 1800,
+		loot_settle = 1.2,      -- after the last kill, wait this long for drops to land
+	},
+	-- boss coin sweep right after the kill (Loot Boss Coins)
+	boss_coins = {window = 9.5, radius = 2200, hp_min = 0.25},
+	-- coin pickup after a sideshow round
+	post_round_loot = {window = 5.5, radius = 1500, hp_min = 0.35, enemy_radius = 550},
+	-- Stack & Burst: pulling a pack together for a ready AoE ultimate (fight.STACK gates the cast)
+	stack = {
+		scan = 900,         -- enemies this close count toward the pack
+		min_units = 5,      -- fewer than this is not worth running for
+		melee_share = 0.6,  -- at least this share must be melee chasers (ranged mobs don't bunch)
+		hp_min = 0.50,      -- below this HP the hero doesn't play games with a crowd
+		hp_abort = 0.40,    -- a gather already running is dropped below this
+		pull_dist = 320,    -- how far to run so the chasers pile up behind
+		pull_time = 1.1,
+		collapse_time = 0.9, -- standing still while they close in
+		cooldown = 8,       -- before the next gather
+		cast_hold_max = 3.0, -- how long a ready ult may wait for the pack (fight.STACK.hold_max)
+	},
+	-- enemy positions are judged this far ahead when picking where to stand while kiting
+	kite_ahead = 0.35,
+	-- running for an open exit
+	rush = {
+		lane_clear = 3.5,       -- threat along the path at or under this counts as clear
+		camp_radius = 330, camp_threat = 5.0, camp_hp = 0.55, -- a clump at the door with HP under camp_hp
+		boss_done_hp = 0.34, lane_hp = 0.32, near_hp = 0.28, mid_hp = 0.36, late_hp = 0.32,
+		near = 860, mid = 2200, far = 4200, -- path length to the exit
+		late_after = 2.5,       -- seconds into the rush before committing anyway
+	},
+}
+
 local function in_mode()
 	return Engine.IsInGame() and Engine.GetLevelNameShort() == "camp"
 end
@@ -5157,8 +5848,30 @@ local function log(...)
 	print(table.concat(parts, " "))
 end
 
+-- Task state machine. Code announces what it is doing with set_task, often several times within
+-- one tick (combat_step says "fight", then a later branch says "gather"); only the task a tick
+-- ends on is a state. task_commit() runs once at the end of every tick and records the change:
+--   run.task_since   when the current state began (task_age() below)
+--   run.task_log     the last TASK_LOG_N transitions {from, to, detail, at, held} for diagnosis
+-- Fast back-and-forth between two states (the classic "bot jitters in place") is logged as flapping.
+-- The states are the keys of S.state (the status-pill labels); anything else is reported once.
+local TASK_LOG_N = 16
+local FLAP_WINDOW, FLAP_COUNT = 3.0, 6
+local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true}
+
+local function task_age()
+	return math.max(0, now() - (run.task_since or now()))
+end
+
 local function set_task(task, detail)
 	if task ~= run.task or detail ~= run.detail then
+		if S.state[task] == nil then
+			run.task_unknown = run.task_unknown or {}
+			if not run.task_unknown[task] then
+				run.task_unknown[task] = true
+				log("task: no status label for", task)
+			end
+		end
 		local t_now = now()
 		local is_combat_flip = (task == "fight" or task == "approach" or task == "evade" or task == "kite")
 			and (run.task == "fight" or run.task == "approach" or run.task == "evade" or run.task == "kite")
@@ -5168,6 +5881,31 @@ local function set_task(task, detail)
 		end
 	end
 	run.task, run.detail = task, detail
+end
+
+local function task_commit()
+	local task = run.task
+	if task == run.task_committed then return end
+	local t_now = now()
+	local held = math.max(0, t_now - (run.task_since or t_now))
+	local tl = run.task_log or {}
+	run.task_log = tl
+	tl[#tl + 1] = {from = run.task_committed, to = task, detail = run.detail, at = t_now, held = held}
+	if #tl > TASK_LOG_N then table.remove(tl, 1) end
+	run.task_committed, run.task_since = task, t_now
+	-- flapping: the last FLAP_COUNT transitions all inside FLAP_WINDOW and bouncing between two states
+	local first = tl[#tl - FLAP_COUNT + 1]
+	if run.flap_logged_at and run.flap_logged_at - t_now > 5 then run.flap_logged_at = nil end
+	if first and t_now - first.at <= FLAP_WINDOW and t_now >= (run.flap_logged_at or 0) then
+		local a, b = tl[#tl].to, tl[#tl].from
+		for i = #tl - FLAP_COUNT + 1, #tl do
+			local e = tl[i]
+			if not ((e.from == a and e.to == b) or (e.from == b and e.to == a)) then return end
+		end
+		if COMBAT_TASKS[a] and COMBAT_TASKS[b] then return end
+		run.flap_logged_at = t_now + 5
+		log(string.format("task flapping: %s <-> %s (%d switches in %.1fs)", tostring(a), tostring(b), FLAP_COUNT, t_now - first.at))
+	end
 end
 
 --#region External Dodger Coordination (Umbrella built-in dodger)
@@ -6277,6 +7015,47 @@ local function hud_panel(id)
 	return p
 end
 
+-- Stage exit ("gate") state. Every write to these run.* fields goes through here, so each
+-- transition is logged with its cause (debug log) - the "why did the bot leave" question:
+--   run.backstage_open   the way backstage is open
+--   run.backstage_event  opened by a server event (notification / airlock arrow), never second-guessed
+--   run.boss_killed(_at) this stage's boss is down
+--   run.had_boss_obj / run.had_survive_obj  the stage showed DefeatBoss / Survive at some point
+--   run.timed_stage / run.ten_left          the stage runs on a clock / "10 seconds left" was shown
+-- Readers keep reading run.* directly; backstage_open() below is the full "is it open" answer.
+local gate = {}
+
+function gate.open(why, from_event)
+	if not run.backstage_open then log("gate open:", why) end
+	run.backstage_open = true
+	if from_event then run.backstage_event = true end
+end
+
+function gate.boss_dead(why)
+	if not run.boss_killed then
+		run.boss_killed_at = now()
+		log("boss dead:", why)
+	end
+	run.boss_killed = true
+end
+
+-- false-open guard: with_boss also forgets the kill and any exit rush in progress
+function gate.close(why, with_boss)
+	if run.backstage_open or (with_boss and run.boss_killed) then log("gate closed:", why) end
+	run.backstage_open = false
+	if with_boss then run.boss_killed, run.backstage_since = false, nil end
+end
+
+-- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
+function gate.reset(why, full)
+	run.backstage_open, run.ten_left, run.timed_stage = false, nil, nil
+	if full then
+		run.backstage_event, run.backstage_since = false, nil
+		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
+	end
+	log("gate reset:", why, full and "(full)" or "")
+end
+
 -- objective type -> done, straight from the stage list classes
 local function read_hud()
 	local was_airlock = run.in_airlock
@@ -6292,7 +7071,7 @@ local function read_hud()
 		run.plate_unmet_since, run.shop_click_at = nil, nil
 		run.wall_cells, run.path, run.last_move = nil, nil, nil
 		run.plate_try, run.plate_spot, run.plate_arrived = 0, nil, nil
-		run.backstage_open, run.ten_left, run.timed_stage = false, nil, nil
+		gate.reset("entered airlock")
 		run.stage_teleported = false
 		-- Drop stage exit markers, cached arch & temporary door walls so we never stick to the entrance curtain
 		run.airlock, run.arrow, run.exit_cache, run.exit_last = nil, nil, nil, nil
@@ -6339,8 +7118,7 @@ local function read_hud()
 		run.stage_start_at = now()
 		run.stage_start_pos = lh and Entity.GetAbsOrigin(lh) or run.last_al_pos
 		run.stage_teleported = false
-		run.backstage_open, run.backstage_event, run.ten_left, run.backstage_since, run.timed_stage = false, false, nil, nil, nil
-		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
+		gate.reset("left airlock", true)
 		run.last_boss_pos, run.boss_center_pt = nil, nil
 		run.opened_chests, run.chest_watch, run.chest_loot_until = {}, nil, nil
 		run.pickup_watch, run.pickup_skip_temp = nil, {}
@@ -6444,15 +7222,14 @@ local function read_hud()
 	if out.DefeatBoss == false then run.had_boss_obj = true end
 	if out.Survive == false then run.had_survive_obj = true end
 	if out.DefeatBoss == true then
-		if not run.boss_killed then run.boss_killed_at = now() end
-		run.boss_killed = true
-		run.backstage_open = true
+		gate.boss_dead("hud: DefeatBoss complete")
+		gate.open("hud: DefeatBoss complete")
 	elseif run.had_boss_obj and out.DefeatBoss == nil and out.Survive == nil and out.GetBackstage == false then
 		-- Boss objective row was replaced by GetBackstage after boss kill: gate is OPEN!
-		run.boss_killed = true
-		run.backstage_open = true
+		gate.boss_dead("hud: boss row replaced by GetBackstage")
+		gate.open("hud: boss row replaced by GetBackstage")
 	elseif run.had_survive_obj and out.Survive == nil and out.DefeatBoss == nil and out.GetBackstage == false then
-		run.backstage_open = true
+		gate.open("hud: survive row replaced by GetBackstage")
 	end
 	-- Guard against a stale/false backstage_open carried into an active Survive or DefeatBoss round.
 	-- NEVER clear it once ui_notification=2 / airlock arrow fired in THIS round or DefeatBoss turned true/nil.
@@ -6460,11 +7237,11 @@ local function read_hud()
 		local gm = run.gamemode
 		local tl = (gm and Entities.Contains(gm)) and Entity.GetField(gm, "m_nPhaseTimeLeft") or nil
 		if type(tl) == "number" and tl > 3 then
-			run.backstage_open = false
+			gate.close("survive clock still running")
 		end
 	end
 	if out.DefeatBoss == false and (run.backstage_open or run.boss_killed) and not run.backstage_event and not run.arrow then
-		run.backstage_open, run.boss_killed, run.backstage_since = false, false, nil
+		gate.close("hud: DefeatBoss still pending", true)
 	end
 end
 
@@ -6511,9 +7288,8 @@ local function on_event(name, data)
 			run.exit_last = run.arrow
 			-- On boss stages (or once Survive isn't counting down), the airlock arrow only appears when the exit unlocks
 			if run.had_boss_obj or run.objectives.DefeatBoss ~= nil or run.objectives.Survive ~= false then
-				run.backstage_open = true
-				run.backstage_event = true
-				if run.had_boss_obj or run.objectives.DefeatBoss ~= nil then run.boss_killed = true end
+				gate.open("event: airlock arrow", true)
+				if run.had_boss_obj or run.objectives.DefeatBoss ~= nil then gate.boss_dead("event: airlock arrow") end
 				if plates.clear_nav_cache then plates.clear_nav_cache() end
 			end
 		end
@@ -6550,7 +7326,7 @@ local function on_event(name, data)
 				local near_shop = false
 				if hero and recent_click and not on_plate_now and not already_done then
 					local hpos = Entity.GetAbsOrigin(hero)
-					for _, u in ipairs(NPCs.GetAll()) do
+					for _, u in ipairs(__world.npcs()) do
 						if (idx > 0 and Entity.GetIndex(u) == idx) or NPC.GetUnitName(u) == SHOPKEEPER then
 							if (Entity.GetAbsOrigin(u) - hpos):Length2D() <= 460 then near_shop = true break end
 						end
@@ -6592,8 +7368,7 @@ local function on_event(name, data)
 	elseif name == "ui_notification" and data.notification_type == 1 then
 		run.ten_left = now()
 	elseif name == "ui_notification" and data.notification_type == 2 then
-		run.backstage_open = true
-		run.backstage_event = true
+		gate.open("event: ui_notification 2", true)
 		fight.brawl = false
 		if run.encounter == "bonus_player_battle" or run.brawl_state then
 			run.brawl_done = true
@@ -6602,21 +7377,18 @@ local function on_event(name, data)
 		run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule = nil, nil, nil, nil
 		if plates.clear_nav_cache then plates.clear_nav_cache() else run.wall_cells, run.path, run.last_move = nil, nil, nil end
 		run.last_move = nil
-		if run.had_boss_obj or run.objectives.DefeatBoss ~= nil then
-			if not run.boss_killed then run.boss_killed_at = now() end
-			run.boss_killed = true
-		end
+		if run.had_boss_obj or run.objectives.DefeatBoss ~= nil then gate.boss_dead("event: ui_notification 2") end
 	elseif name == "ui_notification" and data.notification_type == 0 then
 		-- Retire previous backstage arch/NPCs before forgetting them so we never backtrack
 		local prev_exit = run.exit_last or run.exit_cache or run.last_al_pos or (hero and Entity.GetAbsOrigin(hero) or nil)
 		if prev_exit then run.prev_room_pos = Vector(prev_exit.x, prev_exit.y, prev_exit.z or 0) end
 		if plates.retire_airlock then plates.retire_airlock() end
-		run.backstage_open, run.backstage_event, run.ten_left, run.exit_cache, run.walls, run.stuck_dirs, run.ground = false, false, nil, nil, nil, nil, nil
+		gate.reset("event: ui_notification 0 (stage start)", true)
+		run.exit_cache, run.walls, run.stuck_dirs, run.ground = nil, nil, nil, nil
 		run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule, run.exit_commit_until, run.wall_cells, run.path = nil, nil, nil, nil, nil, nil, nil
 		run.chest_stick = nil
 		run.nav_stick = nil
-	run.plate_unmet_since = nil
-		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
+		run.plate_unmet_since = nil
 		local in_brawl_n0 = (run.encounter == "bonus_player_battle")
 		if in_brawl_n0 and run.brawl_state then
 			if run.brawl_state.done or run.brawl_done then
@@ -6659,7 +7431,7 @@ local function on_event(name, data)
 		run.backstage_since, run.plate_direct_until, run.talk_direct_until, run.shop_closed, run.walk_direct = nil, nil, nil, nil, nil
 		Config.WriteString("dc_shared", "shop_done", "")
 		run.hints = {}
-		run.boss_samples, run.boss_hopeless, run.survive_boss, run.timed_stage, run.arrow = nil, nil, nil, nil, nil
+		run.boss_samples, run.boss_hopeless, run.survive_boss, run.arrow = nil, nil, nil, nil
 		run.rope_fresh = true
 		run.escort_vip, run.escort_since, run.escort_rocks, run.escort_watch, run.escort_roam, run.escort_waiting, run.next_channel_click = nil, nil, nil, nil, nil, nil, nil
 		if not (in_brawl_n0 and (run.brawl_done or (run.brawl_state and (run.brawl_state.started or run.brawl_state.done)))) then
@@ -6696,7 +7468,7 @@ local function survey_optional(hero)
 	if not ui.debug:Get() then return end
 	local team = Entity.GetTeamNum(hero)
 	local seen = {}
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		local name = NPC.GetUnitName(npc) or ""
 		local objective_like = name:find("vip") or name:find("prison") or name:find("outpost") or name:find("crystal")
 			or name:find("button") or name:find("capture") or name:find("retrieval") or name:find("escort")
@@ -6915,7 +7687,7 @@ end
 local function nearest_npc(hero, match, radius)
 	local pos = Entity.GetAbsOrigin(hero)
 	local best, pick = radius or math.huge, nil
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if Entity.IsAlive(npc) and not Entity.IsDormant(npc) then
 			local name = NPC.GetUnitName(npc)
 			if name and match(name, npc) then
@@ -6963,7 +7735,7 @@ function plates.ally_info(hero)
 		if tp_fresh and run.stage_start_pos and (p - run.stage_start_pos):Length2D() < 260 then return true end
 		return false
 	end
-	for _, u in ipairs(NPCs.GetAll()) do
+	for _, u in ipairs(__world.npcs()) do
 		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u) then
 			local p = Entity.GetAbsOrigin(u)
 			local is_rope_r = NPC.HasModifier(u, "modifier_dark_carnival_tight_rope_ready")
@@ -7028,7 +7800,7 @@ function plates.get_scene_lists(force)
 		return ec.props, ec.airlocks
 	end
 	local props, airlocks, holdout_logic = {}, {}, nil
-	for _, e in ipairs(Entities.GetAll()) do
+	for _, e in ipairs(__world.entities()) do
 		local cls = Entity.GetClassName(e)
 		if cls == "C_DynamicProp" then
 			props[#props + 1] = e
@@ -7164,7 +7936,7 @@ end
 function plates.mark_entry_airlock(entry_pos)
 	run.entry_airlocks = run.entry_airlocks or {}
 	if not entry_pos then return end
-	for _, e in ipairs(Entities.GetAll()) do
+	for _, e in ipairs(__world.entities()) do
 		if Entity.GetClassName(e) == "CDOTA_DarkCarnival_Logic_Airlock" then
 			local o = Entity.GetAbsOrigin(e)
 			if o and (o - entry_pos):Length2D() < 560 then
@@ -7285,7 +8057,7 @@ function plates.track_airlock_entities(hero)
 	local seen_n = run.cur_airlock_seen.npcs
 	local seen_a = run.cur_airlock_seen.als
 	local hpos = Entity.GetAbsOrigin(hero)
-	for _, n in ipairs(NPCs.GetAll()) do
+	for _, n in ipairs(__world.npcs()) do
 		if Entity.IsAlive(n) and not Entity.IsDormant(n) then
 			local nm = NPC.GetUnitName(n) or ""
 			if nm:find(NPC_PREFIX, 1, true) == 1 or nm == SHOPKEEPER or nm == "npc_dota_dark_carnival_shrine"
@@ -7343,7 +8115,7 @@ function plates.retire_airlock()
 		return false
 	end
 	if ref or hpos then
-		for _, e in ipairs(Entities.GetAll()) do
+		for _, e in ipairs(__world.entities()) do
 			if Entity.GetClassName(e) == "CDOTA_DarkCarnival_Logic_Airlock" then
 				local o = Entity.GetAbsOrigin(e)
 				if near_room(o, 1100) then
@@ -7352,7 +8124,7 @@ function plates.retire_airlock()
 				end
 			end
 		end
-		for _, n in ipairs(NPCs.GetAll()) do
+		for _, n in ipairs(__world.npcs()) do
 			if Entity.IsAlive(n) then
 				local nm = NPC.GetUnitName(n) or ""
 				if nm:find(NPC_PREFIX, 1, true) == 1 or nm == SHOPKEEPER or nm == "npc_dota_dark_carnival_shrine"
@@ -7638,7 +8410,7 @@ local function nearest_pickup(hero, radius, opts)
 	if t >= (run.next_pickup_scan or 0) then
 		run.next_pickup_scan = t + scan_interval
 		local list, seen = {}, {}
-		local all_e = Entities.GetAll()
+		local all_e = __world.entities()
 		if type(all_e) == "table" then
 			for _, e in pairs(all_e) do
 				if e and Entity.IsEntity(e) then
@@ -7840,7 +8612,7 @@ local function phase_left()
 		gm = nil
 		if now() >= (run.next_gm_scan or 0) then
 			run.next_gm_scan = now() + 5
-			for _, e in ipairs(Entities.GetAll()) do
+			for _, e in ipairs(__world.entities()) do
 				if Entity.GetClassName(e) == "CDOTA_DarkCarnival_GameMode" then gm = e break end
 			end
 		end
@@ -8376,7 +9148,7 @@ function plates.barrier_wait_spot(hero, entry_ref)
 	local entry = entry_ref or run.airlock_entry or run.safe
 	-- 1) Look for the forward room target behind the barrier (shopkeeper, event NPC, chest, door prize, or next airlock)
 	local fwd_tgt, fwd_d = nil, math.huge
-	for _, n in ipairs(NPCs.GetAll()) do
+	for _, n in ipairs(__world.npcs()) do
 		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not plates.is_old_npc(n) and not plates.is_bad_npc(n) then
 			local nm = NPC.GetUnitName(n) or ""
 			local is_fwd = (nm == SHOPKEEPER)
@@ -8503,7 +9275,7 @@ function plates.find_roshan(hero)
 		return nil, nil, math.huge
 	end
 	local found = nil
-	for _, n in ipairs(NPCs.GetAll()) do
+	for _, n in ipairs(__world.npcs()) do
 		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) then
 			local nm = (NPC.GetUnitName(n) or ""):lower()
 			if nm == "npc_dota_cosmic_roshan" or (nm:find("roshan", 1, true) and not Entity.IsSameTeam(hero, n)) then
@@ -9014,7 +9786,7 @@ walk_to = function(goal, attack_move)
 			end
 			local ally_near = false
 			local team = Entity.GetTeamNum(hero)
-			for _, u in ipairs(NPCs.GetAll()) do
+			for _, u in ipairs(__world.npcs()) do
 				if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u)
 					and (Entity.GetAbsOrigin(u) - Vector(x, y, pos.z)):Length2D() < 135 then
 					ally_near = true
@@ -9181,7 +9953,7 @@ local function exit_spot(hero, allow_fallback)
 		end)
 		if not pick and safe then
 			local farthest, far_d = nil, 450
-			for _, npc in ipairs(NPCs.GetAll()) do
+			for _, npc in ipairs(__world.npcs()) do
 				if Entity.IsAlive(npc) and NPC.GetUnitName(npc) == "npc_dota_building_airlock_indicator" and not plates.is_old_npc(npc) then
 					local no = Entity.GetAbsOrigin(npc)
 					if not plates.is_old_point(no, 420) then
@@ -9973,6 +10745,12 @@ end
 
 local fight_step, sustain
 
+-- the threat model fills shared.danger_at (nothing else in this script does) and reports enemy
+-- thinkers it doesn't know yet, so they can be registered as hazards
+threat.install()
+threat.on_unknown = function(modifier_name) log("threat: unknown enemy thinker", modifier_name) end
+fight.STACK.hold_max = TUNE.stack.cast_hold_max
+
 -- How much the hero can stand in at once (in enemy weight: creep 1, boss 3, hero 4). Grows with
 -- level, shrinks as health drops: ~3 creeps for a fresh level 1 hero, 15+ for a geared one.
 local function engage_limit(hero, hp)
@@ -10102,7 +10880,7 @@ function spot.find_any_boss(hero, pos)
 	local my_team = Entity.GetTeamNum(hero)
 	local inv_s = Enum.ModifierState and Enum.ModifierState.MODIFIER_STATE_INVULNERABLE or 8
 	local best, best_pos, best_inv, best_d = nil, nil, false, math.huge
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc)
 			and not NPC.IsHero(npc) and Entity.GetTeamNum(npc) ~= my_team then
 			local un = NPC.GetUnitName(npc) or ""
@@ -10270,7 +11048,7 @@ function spot.scan(hero, t)
 		spot.boss = nil
 		if t >= spot.boss_next then
 			spot.boss_next = t + 0.8
-			for _, npc in ipairs(NPCs.GetAll()) do
+			for _, npc in ipairs(__world.npcs()) do
 				if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not Entity.IsSameTeam(hero, npc)
 					and spot.is_boss_unit(NPC.GetUnitName(npc), npc) then
 					spot.boss = npc
@@ -10287,7 +11065,7 @@ function spot.scan(hero, t)
 	local want_scan = spot.boss ~= nil or wants("DefeatBoss") or next(spot.particles) ~= nil or spot.active
 	if want_scan then
 		local hpos_sp = Entity.GetAbsOrigin(hero)
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if not Entity.IsDormant(npc) and NPC.GetUnitName(npc) == "npc_dota_thinker" and spot.is_spotlight_thinker(npc) then
 				local p = Entity.GetAbsOrigin(npc)
 				if p and (p - hpos_sp):Length2D() < 4500 then
@@ -10491,7 +11269,7 @@ function spot.arena_center(hero, pos)
 	end
 	-- 2) If teammates already walked deep inside the arena (>320u from entrance), join their center
 	local sx, sy, n = 0, 0, 0
-	for _, u in ipairs(NPCs.GetAll()) do
+	for _, u in ipairs(__world.npcs()) do
 		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) and Entity.IsSameTeam(hero, u) then
 			local p = Entity.GetAbsOrigin(u)
 			local deep = (not start_p) or (p - start_p):Length2D() > 320
@@ -10583,8 +11361,10 @@ local function spot_cost(x, y, units, margin, focus, range, want)
 	-- telegraphed spells the Dodger is tracking: never pick a spot inside one
 	local c = (shared.danger_at and shared.danger_at(x, y) * 6 or 0) + spot.outside_penalty(x, y)
 	local stand = run and run.standoff
+	local ahead = TUNE.kite_ahead
 	for _, u in ipairs(units) do
-		local d = fight.dist(x, y, u.x, u.y)
+		-- where the enemy will be by the time we get there (threat model's best guess of its motion)
+		local d = fight.dist(x, y, u.x + (u.vx or 0) * ahead, u.y + (u.vy or 0) * ahead)
 		local depth = u.reach + margin - d
 		if depth > 0 then c = c + u.threat * depth / 100 end
 		-- a mild push away from crowds in general, so the hero drifts toward open ground
@@ -10839,7 +11619,7 @@ local function boss_dump(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	Log.Write(string.format("[bdump] %s pos=(%.0f,%.0f,%.0f)", tostring(kind), pos.x, pos.y, pos.z or 0))
 	local n_ent = 0
-	for _, e in ipairs(Entities.GetAll()) do
+	for _, e in ipairs(__world.entities()) do
 		if e ~= hero then
 			local ok_o, o = pcall(Entity.GetAbsOrigin, e)
 			if ok_o and o then
@@ -10874,6 +11654,99 @@ end
 -- `anchor`: a softer pull (the exit during a survive stage) that keeps the hunt & kiting leaning toward the door.
 -- `goal_final`: final destination used for A* `walk_to` fallback when local rings can't pass a tight turn.
 -- `exit_rush`: true once backstage gate is OPEN — bias strongly toward entering instead of kiting away forever.
+-- Stack & Burst, the moving half (the casting half is fight.STACK in dc_fight): with a big AoE
+-- ready and melee creeps chasing us spread out, run a short way from the crowd's middle - toward
+-- the calmest ground - so they pile up behind, then stop and let them close in. The cast gate fires
+-- the spell into the pack as soon as it is tight enough. One gather at a time, then a cooldown.
+local function stack_step(hero, units, hp, exit_rush)
+	local G = TUNE.stack
+	fight.STACK.enabled = ui.stack:Get()
+	local t = now()
+	-- the clock went back (new match, scripts reloaded): old timers mean nothing
+	if run.gather_next and run.gather_next - t > G.cooldown then run.gather_next = nil end
+	if run.gather and run.gather.started > t then run.gather = nil end
+	local g = run.gather
+	if exit_rush or not ui.stack:Get() or not ui.fight:Get() then
+		run.gather = nil
+		return false
+	end
+	-- no ready spell (or it just went out): nothing to gather for
+	local ab, radius = fight.stack_spell(hero)
+	if not ab then
+		if g then log("stack: done", string.format("%.1fs", t - g.started)) end
+		run.gather = nil
+		return false
+	end
+	if g and t > g.until_t then
+		log("stack: gave up, the pack did not form")
+		run.gather, run.gather_next = nil, t + G.cooldown
+		return false
+	end
+	local pos = Entity.GetAbsOrigin(hero)
+	local hx, hy = pos.x, pos.y
+	-- taking a beating or standing in a telegraph mid-gather: drop it, normal fighting/dodging takes over
+	if g and (hp < G.hp_abort or (shared.danger_at and shared.danger_at(hx, hy) > 0)) then
+		log("stack: aborted", string.format("hp %.0f%%", hp * 100))
+		run.gather, run.gather_next = nil, t + G.cooldown
+		return false
+	end
+	if not g then
+		if t < (run.gather_next or 0) or hp < G.hp_min then return false end
+		local total, melee, cx, cy = 0, 0, 0, 0
+		local near = {}
+		for _, u in ipairs(units) do
+			if u.big or u.hero then return false end
+			if fight.dist(hx, hy, u.x, u.y) <= G.scan then
+				total, cx, cy = total + 1, cx + u.x, cy + u.y
+				if not u.ranged then melee = melee + 1 end
+				near[#near + 1] = u
+			end
+		end
+		if total < G.min_units or melee < total * G.melee_share then return false end
+		if shared.danger_at and shared.danger_at(hx, hy) > 0 then return false end
+		-- already tight: the cast gate takes it from here
+		local pack = threat.stacks(near, radius, 0, 1)[1]
+		if pack and pack.hits >= math.max(fight.STACK.min_hits, math.ceil(total * fight.STACK.share)) then return false end
+		cx, cy = cx / total, cy / total
+		local away = math.atan(hy - cy, hx - cx)
+		local best_x, best_y, best_p
+		for _, da in ipairs({0, 0.5, -0.5, 1.0, -1.0}) do
+			local a = away + da
+			local px, py = hx + math.cos(a) * G.pull_dist, hy + math.sin(a) * G.pull_dist
+			if GridNav.IsTraversable(Vector(px, py, pos.z)) and not (shared.danger_at and shared.danger_at(px, py) > 0) then
+				local p = threat.pressure(units, px, py, G.pull_time)
+				if not best_p or p < best_p then best_x, best_y, best_p = px, py, p end
+			end
+		end
+		if not best_x then return false end
+		g = {phase = "pull", since = t, started = t, x = best_x, y = best_y, held = false,
+			until_t = t + G.pull_time + G.collapse_time + 0.5}
+		run.gather = g
+		log("stack: pulling", total, "units for", Ability.GetName(ab))
+	end
+	if g.phase == "pull" then
+		if t - g.since < G.pull_time and fight.dist(hx, hy, g.x, g.y) > 60 then
+			set_task("gather", S.gather_phase.pull)
+			-- quick spells still go out on the run; the big one waits in the cast gate until the pack is ripe
+			if fight_step(hero, units, true, true, {kiting = true}) then return true end
+			move_to(Vector(g.x, g.y, pos.z), false)
+			return true
+		end
+		g.phase, g.since = "collapse", t
+	end
+	if t - g.since >= G.collapse_time then
+		run.gather, run.gather_next = nil, t + G.cooldown
+		return false
+	end
+	set_task("gather", S.gather_phase.collapse)
+	if fight_step(hero, units, false, true, {}) then return true end
+	if not g.held then
+		g.held = true
+		order(ORDER.DOTA_UNIT_ORDER_HOLD_POSITION)
+	end
+	return true
+end
+
 local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush)
 	local t = now()
 	local pos = Entity.GetAbsOrigin(hero)
@@ -10963,6 +11836,7 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	end
 	local kiting_now = exit_rush or hp < (careful and 0.66 or 0.55) or close_melee > engage_limit(hero, hp) * (careful and 0.75 or 0.9) or t < (shared.kiting_until or 0)
 	local cast_max_cp = exit_rush and 0.22 or ((kiting_now and close_melee >= 2.5 and hp < 0.50) and 0.28 or nil)
+	if stack_step(hero, units, hp, exit_rush) then return true end
 	if fight_step(hero, units, kiting_now, true, {kiting = kiting_now, max_cp = cast_max_cp}) then return true end
 
 	-- the swing, read from the hero's own attack animations (+ Umbrella's ZHelpers wind-up tracker when present)
@@ -11719,7 +12593,7 @@ local OPT = "npc_dota_dark_carnival_"
 
 local function alive_named(name)
 	local out = {}
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and NPC.GetUnitName(npc) == name then out[#out + 1] = npc end
 	end
 	return out
@@ -11935,7 +12809,7 @@ local function crystal_vip(hero)
 	if vip then return vip end
 	local hpos = Entity.GetAbsOrigin(hero)
 	local best, best_d = nil, math.huge
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) then
 			local nm = (NPC.GetUnitName(npc) or ""):lower()
 			if nm:find("dark_carnival", 1, true) and (nm:find("retrieval_vip", 1, true) or nm:find("escort_vip", 1, true) or nm:find("defend_vip", 1, true)) then
@@ -12004,7 +12878,7 @@ local function optional_safe(hero)
 		if c and (Entity.GetAbsOrigin(c) - pos):Length2D() <= 580 then near_hold = true; break end
 	end
 	if not near_hold then
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) then
 				local o = Entity.GetAbsOrigin(npc)
 				if (o - pos):Length2D() <= 580 then
@@ -12284,7 +13158,7 @@ local function optional_step(hero)
 	-- never interrupt our own right-click / CastTarget approach with objective_walk, and alternate modes on retry!
 	local outposts = alive_named(OPT .. "channel_outpost")
 	if #outposts == 0 then
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) then
 				local nm = (NPC.GetUnitName(npc) or ""):lower()
 				-- Watch towers are NOT capturable outposts — never feed them to the interact order (user report).
@@ -12583,7 +13457,7 @@ local function optional_step(hero)
 	local cap_list = alive_named(OPT .. "capture_point")
 	if #cap_list == 0 then
 		-- Act 2 fallback: match variant capture / control point unit or thinker names
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) then
 				local nm = (NPC.GetUnitName(npc) or ""):lower()
 				if nm:find("dark_carnival", 1, true) and (nm:find("capture", 1, true) or nm:find("control_point", 1, true) or nm:find("defend_point", 1, true)) then
@@ -12650,7 +13524,7 @@ local function optional_step(hero)
 
 		-- 1) Record any visible/known escort crystal/gem units (including Act 2 variants)
 		local rock_npc, rock_pos, rock_d = nil, nil, math.huge
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if npc ~= vip and Entity.IsAlive(npc) then
 				local nm = (NPC.GetUnitName(npc) or ""):lower()
 				if not NPC.HasModifier(npc, "modifier_dark_carnival_teleport_then_delete") then
@@ -13253,7 +14127,7 @@ function side.scan_pickups_and_hazards(hero, pos, max_r)
 	local team = Entity.GetTeamNum(hero)
 	local enc = (run.encounter or ""):lower()
 	local is_globe_enc = enc:find("globe", 1, true) ~= nil or enc:find("ball", 1, true) ~= nil
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and not NPC.IsHero(npc) and not Entity.IsDormant(npc) then
 			local o = Entity.GetAbsOrigin(npc)
 			if o and (o - pos):Length2D() <= max_r and math.abs((o.z or pos.z) - pos.z) <= 450 then
@@ -13302,7 +14176,7 @@ function side.scan_pickups_and_hazards(hero, pos, max_r)
 	if t >= (side.next_ent_scan or 0) then
 		side.next_ent_scan = t + 0.25
 		local plist, props, hprops, mcounts, hmcounts = {}, {}, {}, {}, {}
-		for _, e in ipairs(Entities.GetAll()) do
+		for _, e in ipairs(__world.entities()) do
 			local cn = Entity.GetClassName(e) or ""
 			local lcn = cn:lower()
 			if cn == "CDOTA_DarkCarnival_Pickup" or cn == "C_DOTA_DarkCarnival_Pickup"
@@ -13506,7 +14380,7 @@ local function scan_field(hero)
 	side.next_scan = t + 6
 	local pos = Entity.GetAbsOrigin(hero)
 	local seen = {}
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and (Entity.GetAbsOrigin(npc) - pos):Length2D() < 2500 then
 			local key = NPC.GetUnitName(npc) .. "/" .. first_modifier(npc)
 			seen[key] = (seen[key] or 0) + 1
@@ -13740,7 +14614,7 @@ end
 
 function sready.update_peers(hero, t, opts)
 	local peers, ready_peers, still_peers = {}, {}, {}
-	for _, u in ipairs(NPCs.GetAll()) do
+	for _, u in ipairs(__world.npcs()) do
 		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) then
 			local idx = Entity.GetIndex(u)
 			local p = Entity.GetAbsOrigin(u)
@@ -13869,7 +14743,7 @@ function sready.find_room_origin(hero, kind)
 	local pos = Entity.GetAbsOrigin(hero)
 	if cfg and cfg.logic then
 		local best_o, best_d = nil, 7500
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if npc ~= hero and Entity.IsEntity(npc) then
 				local un = NPC.GetUnitName(npc)
 				if un == cfg.logic then
@@ -13880,7 +14754,7 @@ function sready.find_room_origin(hero, kind)
 			end
 		end
 		if best_o then return best_o end
-		for _, e in ipairs(Entities.GetAll()) do
+		for _, e in ipairs(__world.entities()) do
 			if e ~= hero and Entity.IsEntity(e) and Entity.IsNPC(e) then
 				local un = Entity.GetUnitName(e)
 				if un == cfg.logic then
@@ -13970,12 +14844,13 @@ function sready.find_room_origin(hero, kind)
 end
 
 function sready.post_round_loot(hero, pos)
-	if hp_frac(hero) <= 0.35 then return false end
-	if #fight.enemies(hero, pos, 550) > 0 then return false end
+	local P = TUNE.post_round_loot
+	if hp_frac(hero) <= P.hp_min then return false end
+	if #fight.enemies(hero, pos, P.enemy_radius) > 0 then return false end
 	local t = now()
 	side.post_loot_since = side.post_loot_since or t
-	if t - side.post_loot_since > 5.5 then return false end
-	local drop, info = nearest_pickup(hero, 1500, {fast = true, coins_only = true, safe_only = true, include_physical = true, check_path = true})
+	if t - side.post_loot_since > P.window then return false end
+	local drop, info = nearest_pickup(hero, P.radius, {fast = true, coins_only = true, safe_only = true, include_physical = true, check_path = true})
 	if drop and info then
 		if plates.approach_pickup(hero, drop, info, 2.8) then
 			set_task("sideshow", "loot coins")
@@ -14120,7 +14995,7 @@ function sready.gather(hero, pos, anchor, opts)
 	end
 
 	-- 1) Explicit button / plate / lever / cannon NPCs (skip dormant & retired previous-room NPCs!)
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) and not plates.is_old_npc(npc) then
 			local name = (NPC.GetUnitName(npc) or ""):lower()
 			local o = Entity.GetAbsOrigin(npc)
@@ -14491,7 +15366,7 @@ end
 -- climb up onto the visible raised central cannon hill (dz >= +64u) toward cannon props / peers.
 function sready.cannon_hill_fallback(hero, pos)
 	local best, best_sc = nil, math.huge
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) and not plates.is_old_npc(npc) then
 			local nm = (NPC.GetUnitName(npc) or ""):lower()
 			if nm ~= "npc_dota_dark_carnival_hero_cannonball"
@@ -14692,7 +15567,7 @@ function sready.cannon_mount(hero, only_reachable)
 			end
 		end
 		-- 4) Cannon NPCs (if any are networked)
-		for _, npc in ipairs(NPCs.GetAll()) do
+		for _, npc in ipairs(__world.npcs()) do
 			if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) and not plates.is_old_npc(npc) then
 				if scan(npc) and not sready.npc_is_occupied(hero, npc, allies, 135) then
 					add_cand(Entity.GetIndex(npc), npc, Entity.GetAbsOrigin(npc), 2.5)
@@ -14860,7 +15735,7 @@ function sready.unicycle_mount(hero, only_reachable)
 			add_cand("map_uni_" .. i, nil, o, 2)
 		end
 	end
-	for _, n in ipairs(NPCs.GetAll()) do
+	for _, n in ipairs(__world.npcs()) do
 		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) and not plates.is_old_npc(n) then
 			local ln = (NPC.GetUnitName(n) or ""):lower()
 			local skip_n = ln == "npc_dota_dark_carnival_unicycle_race"
@@ -14989,7 +15864,7 @@ function sready.mount_allies(hero, opts)
 		out[#out + 1] = {unit = u, pos = p, idx = idx, mounted = mounted}
 	end
 	for _, u in ipairs(Heroes.GetAll()) do add_hero(u) end
-	for _, u in ipairs(NPCs.GetAll()) do add_hero(u) end
+	for _, u in ipairs(__world.npcs()) do add_hero(u) end
 	return out
 end
 
@@ -15047,7 +15922,7 @@ function sready.globe_mount(hero, only_reachable)
 	-- Also track ACTUALLY occupied ball NPCs (moving, rider modifier, or ally hero standing/mounted right on it!).
 	-- NEVER mark a stationary, riderless globe NPC as occupied just because Entity.IsSameTeam(hero, n) is true!
 	local occupied_balls = {}
-	for _, n in ipairs(NPCs.GetAll()) do
+	for _, n in ipairs(__world.npcs()) do
 		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) then
 			local ln = (NPC.GetUnitName(n) or ""):lower()
 			if ln ~= "npc_dota_dark_carnival_rolling_globe"
@@ -15113,7 +15988,7 @@ function sready.globe_mount(hero, only_reachable)
 			end
 		end
 		-- 3) Stationary, unoccupied globe NPC fallback (regardless of team — free mounts can spawn on TEAM_GOODGUYS!)
-		for _, n in ipairs(NPCs.GetAll()) do
+		for _, n in ipairs(__world.npcs()) do
 			if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n)
 				and not plates.is_old_npc(n) then
 				local ln = (NPC.GetUnitName(n) or ""):lower()
@@ -15329,7 +16204,7 @@ function sready.rope_mount(hero)
 		end
 
 		-- 3) Tightrope launch NPCs (if any are networked)
-		for _, n in ipairs(NPCs.GetAll()) do
+		for _, n in ipairs(__world.npcs()) do
 			if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) and not plates.is_old_npc(n) then
 				local ln = (NPC.GetUnitName(n) or ""):lower()
 				if ln ~= "npc_dota_dark_carnival_tight_rope"
@@ -15387,7 +16262,7 @@ function sready.rope_mount(hero)
 		-- the [bdump] entity survey showed these sitting on the launch ledges (x~5643, y~737/1122/1300).
 		-- They are the actual per-lane buttons: the bot never stepped on the free one and stood
 		-- ~2s "searching" at the mid curtain. Treat their positions as mount pads.
-		for _, e in ipairs(Entities.GetAll()) do
+		for _, e in ipairs(__world.entities()) do
 			if e ~= hero then
 				local okc, cn = pcall(Entity.GetClassName, e)
 				local cls = okc and cn and cn:lower() or ""
@@ -15791,7 +16666,7 @@ function sready.log_once(hero, pos, ready_peers)
 		if #mods >= 4 then break end
 	end
 	local units = {}
-	for _, npc in ipairs(NPCs.GetAll()) do
+	for _, npc in ipairs(__world.npcs()) do
 		if npc ~= hero and Entity.IsAlive(npc) and not NPC.IsHero(npc) then
 			local d = (Entity.GetAbsOrigin(npc) - pos):Length2D()
 			if d < 1800 then
@@ -16006,7 +16881,7 @@ function sready.advance_into_room(hero, label, opts)
 		local mys_ctr = nil
 		if is_mys then
 			local bx, by, bz, bn = 0, 0, 0, 0
-			for _, n in ipairs(NPCs.GetAll()) do
+			for _, n in ipairs(__world.npcs()) do
 				if n ~= hero and Entity.IsEntity(n) then
 					local un = NPC.GetUnitName(n) or ""
 					if un == "npc_dota_dark_carnival_mystery_box" then
@@ -16091,7 +16966,7 @@ local function rope_setup(hero, pos, is_ready)
 	if not rope.surveyed and ui.debug:Get() then
 		rope.surveyed = true
 		local count, near = {}, {}
-		for _, e in ipairs(Entities.GetAll()) do
+		for _, e in ipairs(__world.entities()) do
 			local class = Entity.GetClassName(e) or "?"
 			local o = Entity.GetAbsOrigin(e)
 			local d = (o - pos):Length2D()
@@ -16215,7 +17090,7 @@ local function sideshow_dump(hero, kind)
 	end
 	Log.Write("[dump] hero mods=" .. (#hmods > 0 and table.concat(hmods, ",") or "(none)"))
 	local entries = {}
-	for _, e in ipairs(Entities.GetAll()) do
+	for _, e in ipairs(__world.entities()) do
 		if e ~= hero then
 			local ok_o, o = pcall(Entity.GetAbsOrigin, e)
 			if ok_o and o then
@@ -16652,7 +17527,7 @@ local function sideshow_step(hero, forced_kind)
 		local my_hp = hp_frac(hero)
 		if bs.hp_snap[my_idx] == nil or my_hp > bs.hp_snap[my_idx] then bs.hp_snap[my_idx] = my_hp end
 		if t_in >= 2.5 and (bs.hp_snap[my_idx] - my_hp) >= 0.10 then dmg_n = dmg_n + 1 end
-		for _, u in ipairs(NPCs.GetAll()) do
+		for _, u in ipairs(__world.npcs()) do
 			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not Entity.IsDormant(u) then
 				local uid = Entity.GetIndex(u)
 				if not Entity.IsAlive(u) then
@@ -16831,7 +17706,7 @@ local function airlock_step(hero)
 	-- targets so we never walk straight into a fence toward an adjacent or previous backstage.
 	local function pick_room_npc(pred, max_r)
 		local list = {}
-		for _, n in ipairs(NPCs.GetAll()) do
+		for _, n in ipairs(__world.npcs()) do
 			if n ~= hero and Entity.IsAlive(n) and in_this_room(n) then
 				local nm = NPC.GetUnitName(n) or ""
 				if pred(nm, n) then
@@ -16998,7 +17873,7 @@ local function airlock_step(hero)
 		if cd <= 220 then cw.arrived = cw.arrived or t end
 		local ally_ch = false
 		if cd <= 420 then
-			for _, u in ipairs(NPCs.GetAll()) do
+			for _, u in ipairs(__world.npcs()) do
 				if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) and Entity.IsSameTeam(hero, u) then
 					if (Entity.GetAbsOrigin(u) - cpos):Length2D() <= 240 and NPC.IsChannellingAbility(u) then
 						ally_ch = true
@@ -17180,7 +18055,7 @@ local function airlock_step(hero)
 			run.talk_retries = run.talk_retries or {}
 			local best, best_pri, best_d
 			local hpos = Entity.GetAbsOrigin(hero)
-			for _, n in ipairs(NPCs.GetAll()) do
+			for _, n in ipairs(__world.npcs()) do
 				if n ~= hero and Entity.IsAlive(n) and in_this_room(n) then
 					local name = NPC.GetUnitName(n)
 					local idx = Entity.GetIndex(n)
@@ -17265,6 +18140,86 @@ local function airlock_step(hero)
 	return false
 end
 
+-- Gate is open, but don't sprint out of a half-cleared arena: finish off the mobs around us and
+-- sweep the loot first. Bounded by the "Clear Before Exit" time cap, HP, crowd size, a running
+-- phase clock and the team already waiting at the exit. Once it decides to leave it stays decided
+-- for this gate (no flapping between harvesting and rushing). R'shan is handled by the caller.
+function sready.post_gate_harvest(hero, pos, exit_goal)
+	local t = now()
+	local h = run.harvest
+	if not h or h.key ~= run.stage_start_at then
+		h = {key = run.stage_start_at, since = t, over = false, team_wait = nil}
+		run.harvest = h
+	end
+	if h.over then return false end
+	local function done(why)
+		h.over = true
+		log("harvest over:", why, string.format("%.1fs", t - h.since))
+		return false
+	end
+	local cap = ui.harvest_time and ui.harvest_time:Get() or 0
+	if not (ui.harvest and ui.harvest:Get()) or cap <= 0 then return done("off") end
+	local enc = (run.encounter or ""):lower()
+	if enc:find("^bonus_") or enc:find("^sideshow_") or enc:find("^minigame_") then return done("bonus stage") end
+	if run.in_airlock or run.in_vestibule then return done("already at exit") end
+	if t - h.since >= cap then return done("time cap") end
+	local hp = hp_frac(hero)
+	if hp < TUNE.harvest.hp_stop then return done("low hp") end
+	-- a clock still ticking after the gate opened: keep enough of it to walk out
+	local left = phase_left()
+	if left and left > 0 then
+		local speed = math.max(200, NPC.GetMoveSpeed(hero))
+		if left < path_length(pos, exit_goal) * 1.3 / speed + TUNE.harvest.clock_margin then return done("clock") end
+	end
+	-- don't make the whole team wait: everyone else already on the exit plate for 6s -> go
+	local peers, rpeers = plates.ally_info(hero)
+	if #peers > 0 and #rpeers >= #peers then
+		h.team_wait = h.team_wait or t
+		if t - h.team_wait >= TUNE.harvest.team_wait then return done("team waiting") end
+	else
+		h.team_wait = nil
+	end
+	if ui.fight:Get() then
+		local units = {}
+		for _, u in ipairs(fight.enemies(hero, pos, TUNE.harvest.enemy_radius)) do
+			if fight.dist(u.x, u.y, exit_goal.x, exit_goal.y) <= TUNE.harvest.enemy_exit_leash then units[#units + 1] = u end
+		end
+		if #units > 0 then
+			local cw = 0
+			for _, u in ipairs(units) do
+				if fight.dist(pos.x, pos.y, u.x, u.y) <= 700 then cw = cw + (u.weight or 1) end
+			end
+			local lim = engage_limit(hero, hp)
+			if cw > lim * TUNE.harvest.crowd_mult or (hp < 0.6 and cw > lim * TUNE.harvest.crowd_mult_hurt) then return done("too many mobs") end
+			h.empty_at = nil
+			combat_step(hero, units, nil, 0.6, exit_goal)
+			set_task("fight", "clear before exit")
+			return true
+		end
+	end
+	local drop, info = nearest_pickup(hero, TUNE.harvest.loot_radius, {fast = true, safe_only = true, include_physical = true, check_path = true})
+	if drop and info and plates.approach_pickup(hero, drop, info, 3.2) then
+		h.empty_at = nil
+		set_task("pickup")
+		return true
+	end
+	local rewards = side.scan_pickups_and_hazards(hero, pos, 1600)
+	local best_r = rewards and rewards[1]
+	if best_r and best_r.pos and (best_r.val or 0) >= 35 and plates.near_path_ok(pos, best_r.pos, 110) then
+		h.empty_at = nil
+		set_task("pickup")
+		walk_to(best_r.pos, false)
+		return true
+	end
+	-- loot can still be raining down right after the last kill: give it a short beat before giving up
+	h.empty_at = h.empty_at or t
+	if t - h.empty_at < TUNE.harvest.loot_settle then
+		set_task("pickup")
+		return true
+	end
+	return done("arena clear")
+end
+
 local function stage_step(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	if not run.safe then run.safe = pos end
@@ -17311,7 +18266,7 @@ local function stage_step(hero)
 	-- R'shan is coming / gate is ACTUALLY open (or boss is dead!): prioritize entering the exit immediately.
 	-- Never fake `open = true` while a timed Survive/DefeatBoss clock is still running (GetBackstage can sit false early!).
 	if wants("DefeatBoss") and not run.backstage_event and not run.arrow and (run.backstage_open or run.boss_killed) then
-		run.backstage_open, run.boss_killed, run.backstage_since = false, false, nil
+		gate.close("DefeatBoss still pending", true)
 	end
 	local open = backstage_open()
 	-- Extra boss-stage safeguard: ONLY after DefeatBoss is no longer pending (DefeatBoss ~= false),
@@ -17338,11 +18293,9 @@ local function stage_step(hero)
 				end
 			end
 			if not boss_alive then
-				if not run.boss_killed then run.boss_killed_at = now() end
-				run.boss_killed = true
-				run.backstage_open = true
+				gate.boss_dead("ally on ready plate, no boss in sight")
+				gate.open("ally on ready plate after boss")
 				open = true
-				log("gate OPEN (ally on ready plate after boss)")
 			end
 		end
 	end
@@ -17359,9 +18312,8 @@ local function stage_step(hero)
 		-- before rushing into the backstage exit! NEVER stop for coins if R'shan is alive!
 		local boss_just_died = (not roshan_live) and (run.boss_killed or run.objectives.DefeatBoss == true)
 			and (ui.boss_coins and ui.boss_coins:Get())
-		if boss_just_died and not run.boss_killed_at then run.boss_killed_at = t_now end
-		if boss_just_died and (t_now - (run.boss_killed_at or t_now)) < 9.5 and hp_frac(hero) > 0.25 then
-			local b_coin, b_info = nearest_pickup(hero, 2200, {fast = true, coins_only = true, safe_only = true, include_physical = true})
+		if boss_just_died and (t_now - (run.boss_killed_at or t_now)) < TUNE.boss_coins.window and hp_frac(hero) > TUNE.boss_coins.hp_min then
+			local b_coin, b_info = nearest_pickup(hero, TUNE.boss_coins.radius, {fast = true, coins_only = true, safe_only = true, include_physical = true})
 			-- A coin sitting safely inside the Puppet King's ring is fair game; nothing else is worth it while spotlighting
 			local in_spot_ok = (not spot.active) or (b_info and spot.point_inside(b_info.pos.x, b_info.pos.y, 44))
 			if b_coin and b_info and in_spot_ok then
@@ -17378,6 +18330,9 @@ local function stage_step(hero)
 				set_task("pickup")
 				return true
 			end
+		end
+		if not roshan_live and not run.backstage_since and sready.post_gate_harvest(hero, pos, exit_goal) then
+			return true
 		end
 		if not run.backstage_since then
 			-- Gate JUST opened: purge stale closed-curtain nav cache & drop any old kite heading immediately!
@@ -17536,30 +18491,31 @@ local function stage_step(hero)
 				end
 			end
 		end
-		local lane_clear = lane_threat <= 3.5
+		local lane_clear = lane_threat <= TUNE.rush.lane_clear
 		-- Survival-first through an OPEN gate (user report: 30+ clowns zerged the bot at the crossing, hp 100->16%).
 		-- Don't walk/burn straight into a clump camping the lane at low HP: kite toward the exit instead,
 		-- the gate does NOT close on us. Only commit when the lane or HP actually allows it.
 		local clump_threat = 0
 		for _, u in ipairs(units) do
-			if fight.dist(pos.x, pos.y, u.x, u.y) < 330 then
+			if fight.dist(pos.x, pos.y, u.x, u.y) < TUNE.rush.camp_radius then
 				clump_threat = clump_threat + (u.threat or u.weight or 1)
 			end
 		end
-		local door_camped = clump_threat >= 5.0 and hp < 0.55
+		local door_camped = clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp
 		-- Wide boss arenas can be 2500-4000u across: commit to the open exit when boss is dead or lane is clear,
 		-- but never into a camped doorway with hp already falling.
 		local boss_done = run.boss_killed or run.objectives.DefeatBoss == true
+		local R = TUNE.rush
 		local direct_commit = roshan_live or (not door_camped and (
-			(boss_done and hp > 0.34 and (#units == 0 or lane_clear or rush_s > 2.5))
-			or (lane_clear and eff_exit <= 4200 and hp > 0.32)
-			or (eff_exit <= 860 and hp > 0.28)
-			or (eff_exit <= 2200 and hp > 0.36)
-			or (rush_s > 2.5 and eff_exit <= 4200 and hp > 0.32)))
+			(boss_done and hp > R.boss_done_hp and (#units == 0 or lane_clear or rush_s > R.late_after))
+			or (lane_clear and eff_exit <= R.far and hp > R.lane_hp)
+			or (eff_exit <= R.near and hp > R.near_hp)
+			or (eff_exit <= R.mid and hp > R.mid_hp)
+			or (rush_s > R.late_after and eff_exit <= R.far and hp > R.late_hp)))
 		-- Hysteresis: once committed (or mid-wall-detour), don't flap back to combat_step every 0.3s
 		if direct_commit then
 			run.rush_commit_until = t_now + 1.4
-		elseif not door_camped and hp > 0.32 and (t_now < (run.rush_commit_until or 0) or (run.walk_detour and t_now < run.walk_detour.until_t)) then
+		elseif not door_camped and hp > R.lane_hp and (t_now < (run.rush_commit_until or 0) or (run.walk_detour and t_now < run.walk_detour.until_t)) then
 			direct_commit = true
 		end
 		if direct_commit then
@@ -17776,8 +18732,9 @@ local function stage_step(hero)
 				if combat_step(hero, units, waypoint(pos, push_goal), p_pull, nil, push_goal) then return true end
 			else
 				-- On killable boss stages, NEVER drift toward the exit — keep full aggression on the boss!
-				local eff_hold = (is_boss_stage and not run.survive_boss) and nil or hold
-				local eff_pull = (is_boss_stage and not run.survive_boss) and nil or anchor_pull
+				-- explicit if: `cond and nil or x` always yields x
+				local eff_hold, eff_pull = hold, anchor_pull
+				if is_boss_stage and not run.survive_boss then eff_hold, eff_pull = nil, nil end
 				if combat_step(hero, units, nil, eff_pull, eff_hold) then return true end
 			end
 		else
@@ -18154,7 +19111,7 @@ local function pick_revive(hero)
 	-- Build ordered cascade anchored as close to the EXIT as the server accepts
 	local team = Entity.GetTeamNum(hero)
 	local fwd_ally, fwd_score = nil, math.huge
-	for _, u in ipairs(NPCs.GetAll()) do
+	for _, u in ipairs(__world.npcs()) do
 		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u) then
 			local up = Entity.GetAbsOrigin(u)
 			local sc = goal and (up - goal):Length2D() or -(up - fell):Length2D()
@@ -18421,8 +19378,15 @@ local function selfplay_on_update_body()
 			sready.cur, sready.arrived = nil, nil
 			run.next_order = 0
 			if ui.debug:Get() or wd.nudged == 1 then
-				Log.Write(string.format("[SelfPlay] Watchdog: сброс застревания (task=%s, airlock=%s, enc=%s)",
-					tostring(run.task), tostring(run.in_airlock), tostring(run.encounter)))
+				-- the transitions that led here say more than the task we got stuck in
+				local trail = {}
+				local tl = run.task_log or {}
+				for i = math.max(1, #tl - 4), #tl do
+					trail[#trail + 1] = string.format("%s>%s(%.1fs)", tostring(tl[i].from), tostring(tl[i].to), tl[i].held)
+				end
+				Log.Write(string.format("[SelfPlay] Watchdog: сброс застревания (task=%s %.1fs, detail=%s, airlock=%s, enc=%s) путь: %s",
+					tostring(run.task), task_age(), tostring(run.detail), tostring(run.in_airlock), tostring(run.encounter),
+					table.concat(trail, " ")))
 			end
 			-- If truly idle with no action taken, walk toward the nearest living teammate (>320u away)
 			if run.task == "idle" or ((run.task == "plate" or run.task == "plate_go") and wd.nudged >= 2) then
@@ -18436,19 +19400,35 @@ local function selfplay_on_update_body()
 	else
 		run.wd = nil
 	end
+	-- once a minute: how well each motion model predicted enemies (debug log), and drop dead records
+	if t >= (run.threat_report_at or 0) or run.threat_report_at - t > 60 then
+		run.threat_report_at = t + 60
+		threat.forget_stale()
+		log(threat.report())
+	end
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
 end
 
 function selfplay.OnUpdate()
 	local ok, err = pcall(selfplay_on_update_body)
+	-- whatever the tick ended on is the state (the body has many early returns)
+	task_commit()
 	if not ok then
+		-- every failure cuts the tick short, so keep reporting it: once, then a count every 10s
 		local key = tostring(err)
 		run.err_seen = run.err_seen or {}
-		if not run.err_seen[key] then
-			run.err_seen[key] = true
-			log("OnUpdate error (suppressed after first):", key)
-	end
+		local e = run.err_seen[key]
+		if not e then
+			e = {n = 0, at = -math.huge}
+			run.err_seen[key] = e
+		end
+		e.n = e.n + 1
+		local t = os.clock()
+		if t - e.at >= 10 then
+			Log.Write(string.format("[SelfPlay] OnUpdate error (x%d): %s", e.n, key))
+			e.at, e.n = t, 0
+		end
 	end
 end
 
@@ -18516,7 +19496,7 @@ function selfplay.OnDraw()
 		if ok_f and fmt then state = fmt end
 	end
 	local warn = run.on and ext.umb_warn(now())
-	local title = DC_VERSION
+	local title = DC_VERSION_LABEL
 	local text = title .. " · " .. (run.on and state or S.state.off) .. (warn and S.umb_off_warn or "")
 	local size = Render.TextSize(font, 13, text)
 	local screen = Render.ScreenSize()
@@ -18541,12 +19521,12 @@ function selfplay.OnGameEnd()
 	run.on, run.armed = false, false
 	run.arrow, run.hints, run.dialog, run.talked, run.visits, run.talk_retries, run.talk_watch, run.airlock = nil, {}, nil, {}, {}, {}, nil, nil
 	run.shop_finishes, run.shop_closed, run.talk_direct_until, run.walk_direct = {}, nil, nil, nil
-	run.airlock_at, run.last_dialog_end, run.backstage_since, run.plate_direct_until = nil, nil, nil, nil
-	run.backstage_open, run.timed_stage, run.ten_left, run.stage_start_at, run.stage_start_pos = false, nil, nil, nil, nil
+	run.airlock_at, run.last_dialog_end, run.plate_direct_until = nil, nil, nil
+	gate.reset("game end", true)
+	run.stage_start_at, run.stage_start_pos = nil, nil
 	run.airlock_entry, run.entry_airlocks, run.old_npcs, run.old_airlocks, run.bad_airlocks = nil, {}, {}, {}, {}
 	run.old_npc_pts, run.old_al_pts, run.bad_airlock_npcs, run.cur_airlock_seen = {}, {}, {}, {npcs = {}, als = {}}
 	run.nav_cache, run.nav_cache_n, run.path_ok_cache, run.ent_cache, run.walk_detour = nil, 0, nil, nil, nil
-	run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.backstage_event = false, false, false, false
 	run.escort_vip, run.escort_since, run.escort_rocks, run.escort_watch, run.escort_roam = nil, nil, nil, nil, nil
 	run.approach_watch, run.explore_pt, run.explore_next, run.last_al_pos, run.next_al_track = nil, nil, nil, nil, nil
 	run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule, run.exit_commit_until, run.cap_peel_until = nil, nil, nil, nil, nil, nil
@@ -18566,6 +19546,9 @@ function selfplay.OnGameEnd()
 	ext.reset()
 	ext.release_camera()
 	fight.forget()
+	-- game time restarts at 0 next match: forget every timer keyed on it
+	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
+	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil
 end
 
 function selfplay.OnPreReload()
@@ -18574,9 +19557,9 @@ end
 --#endregion
 
 return selfplay
-end)()}
+end)
 
-__modules[#__modules + 1] = {"autoplay", (function()
+__add_module("autoplay", function()
 -- Act 2 hero select, Ready Up, Strange Exchange upgrades, and fast post-game disconnect.
 -- (Match search itself is handled by Umbrella's built-in Auto-Search.)
 local autoplay = {}
@@ -19406,9 +20389,9 @@ ui.apply_now:SetCallback(function()
 end)
 
 return autoplay
-end)()}
+end)
 
-__modules[#__modules + 1] = {"combo", (function()
+__add_module("combo", function()
 -- Act 2 combo: hold the key and the hero spends the chosen spells and items on whatever is under
 -- the cursor. Creep packs get the AoE aimed at their thickest spot; in the FFA arena heroes come first.
 local combo = {}
@@ -19618,9 +20601,9 @@ end
 --#endregion
 
 return combo
-end)()}
+end)
 
-__modules[#__modules + 1] = {"sniper", (function()
+__add_module("sniper", function()
 -- Sniper: Assassinate finishes captains one shot can kill. Each captain it kills gives +3 agility,
 -- +50 Assassinate damage and 5% shorter aim (up to 50%), for the rest of the run.
 local sniper = {}
@@ -19711,9 +20694,9 @@ function sniper.OnUpdate()
 end
 
 return sniper
-end)()}
+end)
 
-__modules[#__modules + 1] = {"build", (function()
+__add_module("build", function()
 local build = {}
 
 local protobuf = __require("protobuf")
@@ -23736,7 +24719,7 @@ function B.current_round()
 	if not (B._gm and Entities.Contains(B._gm)) and t >= (B._gm_scan or 0) then
 		B._gm_scan = t + 4
 		B._gm = nil
-		for _, e in pairs(Entities.GetAll() or {}) do
+		for _, e in pairs(__world.entities() or {}) do
 			if Entity.GetClassName(e) == "CDOTA_DarkCarnival_GameMode" then B._gm = e break end
 		end
 	end
@@ -27700,7 +28683,7 @@ function B.try_auto_socket_loose(sync_only)
 	local mgr_slotted = {}
 	if Entity.GetField and Entities and Entities.GetAll then
 		pcall(function()
-			for _, ent in ipairs(Entities.GetAll()) do
+			for _, ent in ipairs(__world.entities()) do
 				if Entity.GetClassName(ent) == "CDOTA_DarkCarnival_GameMode" then
 					local mgr = Entity.GetField(ent, "m_hAffixManager")
 					if type(mgr) == "userdata" then
@@ -28678,9 +29661,9 @@ function build.OnGameEnd()
 end
 
 return build
-end)()}
+end)
 
-__modules[#__modules + 1] = {"stats", (function()
+__add_module("stats", function()
 -- Build Stats: win and pick rates from Act 2 replays, drawn onto the game's own panels.
 -- hero cards get W/P at pick; with a skill point unspent, the ability winners level next gets a marker
 local stats_mod = {}
@@ -29050,19 +30033,23 @@ function stats_mod.OnGameEnd()
 end
 
 return stats_mod
-end)()}
+end)
 
-__modules[#__modules + 1] = {"updater", (function()
--- Wires the updater into the module lifecycle: first check shortly after load, then every minute
--- the module asks dc_updater to tick; dc_updater itself throttles to once an hour plus its retry.
--- The swap finishes with Engine.ReloadScriptSystem.
+__add_module("updater", function()
+-- Wires the updater into the menu and the module lifecycle: dc_updater ticks from OnUpdate and
+-- OnUpdateEx (it throttles itself to once an hour plus retries); a swap finishes with
+-- Engine.ReloadScriptSystem. The "What's new" row carries the release notes in its tooltip.
 local updater = {}
 local UPD = __require("assets.dc_updater")
 local PAGES = __require("assets.dc_menu")
 
 local TEXT = {
-	en = {group = "Updates", auto = "Auto-Update", auto_tip = "Checks GitHub for a new Dark Carnival build every hour and swaps the script in place.\nInert until the update repository is published by the maintainer.", check = "Check", status = "Status"},
-	ru = {group = "Обновления", auto = "Автообновление", auto_tip = "Раз в час проверяет GitHub на новую сборку Dark Carnival и подменяет файл скрипта.\nВыключено, пока автор не опубликует репозиторий обновлений.", check = "Проверить", status = "Статус"},
+	en = {group = "Updates", auto = "Auto-Install Updates", auto_tip = "Checks GitHub every hour and, when a newer build is out, downloads it and replaces this script file.\nOff by default: an installed update overwrites the whole file, including your own edits (a .backup copy is kept).\nWith this off, Check still shows new versions and a second press installs one.",
+		check = "Check", status = "Status", notes = "What's new (hover)", rollback = "Roll back",
+		rollback_tip = "Puts back the version that was replaced by the last update (the .backup next to the script).\nPress again to return to the newer one."},
+	ru = {group = "Обновления", auto = "Автоустановка обновлений", auto_tip = "Раз в час проверяет GitHub и, если вышла новая сборка, скачивает её и заменяет файл скрипта.\nПо умолчанию выключено: обновление перезаписывает весь файл, вместе с твоими правками (копия .backup сохраняется).\nБез неё кнопка «Проверить» покажет новую версию, а повторное нажатие установит её.",
+		check = "Проверить", status = "Статус", notes = "Что нового (наведи)", rollback = "Откатить",
+		rollback_tip = "Возвращает версию, которую заменило последнее обновление (файл .backup рядом со скриптом).\nПовторное нажатие вернёт новую."},
 }
 
 local language_setting = Menu.Find("SettingsHidden", "", "", "", "Main", "Language")
@@ -29078,7 +30065,8 @@ end
 
 local upd_group = group("Updates", S.group)
 local ui = {}
-ui.auto = upd_group:Find("Auto-Update") or upd_group:Switch("Auto-Update", true, "\u{f033}")
+-- new id on purpose: the old "Auto-Update" switch is saved as ON in existing configs
+ui.auto = upd_group:Find("Auto-Install Updates") or upd_group:Switch("Auto-Install Updates", false, "\u{f033}")
 ui.auto:ForceLocalization(S.auto)
 ui.auto:ToolTip(S.auto_tip)
 ui.status = upd_group:Find("Status") or upd_group:Label(S.status)
@@ -29087,7 +30075,15 @@ ui.button = upd_group:Find("Check") or upd_group:Button("Check", function() end)
 ui.button:SetCallback(function() UPD.act(UPD.action()) end)
 ui.button:Icon("\u{e064}")
 ui.button:ForceLocalization(S.check)
+ui.notes = upd_group:Find("Whats New") or upd_group:Label("Whats New")
+pcall(function() ui.notes:ForceLocalization(S.notes) end)
+ui.rollback = upd_group:Find("Roll Back") or upd_group:Button("Roll Back", function() end)
+ui.rollback:SetCallback(function() UPD.rollback() end)
+ui.rollback:Icon("\u{f2ea}")
+ui.rollback:ForceLocalization(S.rollback)
+ui.rollback:ToolTip(S.rollback_tip)
 UPD.ui = ui
+UPD.render()
 
 function updater.OnUpdate()
 	UPD.tick()
@@ -29099,9 +30095,9 @@ function updater.OnUpdateEx()
 end
 
 return updater
-end)()}
+end)
 
-__modules[#__modules + 1] = {"helper", (function()
+__add_module("helper", function()
 local helper = {}
 local PAGES = __require("assets.dc_menu")
 
@@ -29219,7 +30215,7 @@ local function scan_markers(now)
 	markers.next_scan = now + 0.5
 	markers.roshan = nil
 	markers.objectives = {}
-	for _, npc in pairs(NPCs.GetAll()) do
+	for _, npc in pairs(__world.npcs()) do
 		if Entity.IsAlive(npc) and not Entity.IsDormant(npc) then
 			local name = NPC.GetUnitName(npc)
 			if name == roshan_name then
@@ -29306,7 +30302,7 @@ function helper.OnGameEnd()
 end
 
 return helper
-end)()}
+end)
 
 -- One handler per callback name, calling each module's in turn.
 local suite = {}
@@ -29323,6 +30319,7 @@ for name in pairs(__names) do
 		if type(m[2][name]) == "function" then handlers[#handlers + 1] = {m[1], m[2][name]} end
 	end
 	suite[name] = function(...)
+		__world.gen = __world.gen + 1
 		local result
 		for _, pair in ipairs(handlers) do
 			local ok, r = pcall(pair[2], ...)

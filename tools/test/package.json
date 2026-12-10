@@ -1,0 +1,7 @@
+{
+  "name": "dark-carnival-tests",
+  "private": true,
+  "description": "Runs dark_carnival.lua in a Lua 5.3 VM (fengari) against a mocked Umbrella API",
+  "scripts": {"test": "node run.js"},
+  "dependencies": {"fengari": "0.1.4"}
+}

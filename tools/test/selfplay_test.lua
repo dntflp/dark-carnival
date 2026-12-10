@@ -1,0 +1,254 @@
+-- injected at the end of the self-play module (before `return selfplay`): every module local is in scope
+;(function()
+local fails, passes = 0, 0
+local real_print0 = _G.print
+local function check(name, cond, extra)
+	if cond then passes = passes + 1 else fails = fails + 1; real_print0("FAIL: " .. name .. (extra ~= nil and (" -- " .. tostring(extra)) or "")) end
+end
+local real_print = _G.print
+local printed = {}
+_G.print = function(s) printed[#printed + 1] = tostring(s) end
+local function saw(pat) for _, l in ipairs(printed) do if l:find(pat, 1, true) then return true end end return false end
+ui.debug.value = true
+
+local HERO = {id = 1, x = 0, y = 0, hp = 1000, maxhp = 1000, team = 2}
+Heroes.GetLocal = function() return HERO end
+Heroes.GetAll = function() return {HERO} end
+Entity.GetIndex = function(e) return e.id end
+Entity.GetTeamNum = function(e) return e.team or 3 end
+Entity.IsAlive = function() return true end
+Entity.GetAbsOrigin = function(e) return Vector(e.x, e.y, 0) end
+Entity.GetHealth = function(e) return e.hp end
+Entity.GetMaxHealth = function(e) return e.maxhp end
+Entity.GetClassName = function() return "" end
+NPC.GetCurrentLevel = function() return 10 end
+NPC.IsIllusion = function() return false end
+NPC.GetMoveSpeed = function() return 300 end
+GridNav.IsTraversable = function() return true end
+Ability.GetName = function(a) return a.name end
+Entities.GetAll = function() return {} end
+NPCs.GetAll = function() return {} end
+local function tick(dt) GAME_TIME = GAME_TIME + dt; __world.gen = __world.gen + 1 end
+
+-- ---------- gate ----------
+GAME_TIME = 100
+gate.reset("test", true)
+check("gate: closed after full reset", run.backstage_open == false and run.boss_killed == false)
+gate.open("t1")
+check("gate.open", run.backstage_open == true and not run.backstage_event)
+gate.open("t2", true)
+check("gate.open from event marks event", run.backstage_event == true)
+gate.boss_dead("b1")
+local at1 = run.boss_killed_at
+tick(5)
+gate.boss_dead("b2")
+check("gate.boss_dead keeps the first kill time", run.boss_killed == true and run.boss_killed_at == at1)
+run.backstage_since = 99
+gate.close("c", true)
+check("gate.close with_boss clears kill and rush", run.backstage_open == false and run.boss_killed == false and run.backstage_since == nil)
+gate.boss_dead("b3")
+check("gate.boss_dead after close restamps", run.boss_killed_at == GAME_TIME)
+gate.open("o")
+run.ten_left, run.timed_stage = 1, true
+gate.reset("airlock")
+check("gate.reset partial: clock+open cleared, boss kept", run.backstage_open == false and run.ten_left == nil and run.timed_stage == nil and run.boss_killed == true)
+gate.reset("stage", true)
+check("gate.reset full clears boss", run.boss_killed == false and run.boss_killed_at == nil and run.backstage_event == false)
+check("gate transitions logged with cause", saw("gate open: t1") and saw("gate closed: c") and saw("boss dead: b1"))
+run.objectives = {}
+gate.boss_dead("x")
+check("backstage_open() true once boss dead", backstage_open() == true)
+gate.reset("stage", true)
+
+-- ---------- task state machine ----------
+printed = {}
+run.task, run.detail, run.task_since, run.task_log, run.task_committed = "off", nil, nil, nil, "off"
+-- one tick = any number of set_task calls, then task_commit()
+local function tick_task(...)
+	for _, t in ipairs({...}) do set_task(t) end
+	task_commit()
+end
+tick_task("fight"); tick(2)
+tick_task("pickup"); tick(1)
+tick_task("backstage")
+check("task log records transitions", #run.task_log == 3 and run.task_log[2].from == "fight" and run.task_log[2].to == "pickup")
+check("task log held time", math.abs(run.task_log[3].held - 1) < 1e-6, run.task_log[3].held)
+check("task_age", math.abs(task_age()) < 1e-6)
+tick(2.5)
+check("task_age grows", math.abs(task_age() - 2.5) < 1e-6)
+-- several set_task calls inside one tick are not transitions
+local n0 = #run.task_log
+for i = 1, 30 do tick_task("fight", "gather"); tick(0.05) end
+check("intra-tick task changes are not transitions", #run.task_log == n0 + 1, #run.task_log - n0)
+check("intra-tick changes do not reset the state's age", task_age() > 1.4, task_age())
+printed = {}
+check("intra-tick changes are not flapping", not saw("task flapping"))
+for i = 1, 40 do tick_task(i % 2 == 0 and "plate" or "to_exit"); tick(0.1) end
+check("task log capped", #run.task_log == 16, #run.task_log)
+check("flapping detected", saw("task flapping: "))
+local nflap = 0
+for _, l in ipairs(printed) do if l:find("task flapping", 1, true) then nflap = nflap + 1 end end
+check("flapping report rate-limited", nflap <= 2, nflap)
+printed = {}
+run.flap_logged_at = 0
+for i = 1, 20 do tick_task(i % 2 == 0 and "fight" or "kite"); tick(0.1) end
+check("combat flips are not flapping", not saw("task flapping"))
+for i = 1, 6 do tick_task("plate"); tick(1) ; tick_task("to_exit"); tick(1) end
+check("slow alternation is not flapping", not saw("task flapping"))
+tick_task("nonsense_task"); tick_task("fight"); tick_task("nonsense_task")
+local nun = 0
+for _, l in ipairs(printed) do if l:find("no status label for nonsense_task", 1, true) then nun = nun + 1 end end
+check("unknown task reported once", nun == 1, nun)
+tick_task("fight")
+
+-- ---------- post-gate harvest ----------
+local peers, rpeers = {}, {}
+plates.ally_info = function() return peers, rpeers end
+local enemies = {}
+fight.enemies = function() return enemies end
+local combat_calls = 0
+combat_step = function() combat_calls = combat_calls + 1 return true end
+local pickup = nil
+nearest_pickup = function() return pickup and pickup.e, pickup end
+plates.approach_pickup = function() return true end
+side.scan_pickups_and_hazards = function() return {} end
+walk_to = function() end
+path_length = function(a, b) return (a - b and math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)) end
+local exit_goal = Vector(2000, 0, 0)
+local function H() return sready.post_gate_harvest(HERO, Entity.GetAbsOrigin(HERO), exit_goal) end
+local function new_stage() run.stage_start_at = GAME_TIME; run.harvest = nil; run.encounter = ""; run.in_airlock = false; run.in_vestibule = nil end
+GAME_TIME = 1000
+new_stage()
+check("harvest: empty arena waits for drops", H() == true)
+tick(1.3)
+check("harvest: empty arena then leaves", H() == false and run.harvest.over == true)
+check("harvest: stays decided", H() == false)
+new_stage()
+pickup = {e = {}, pos = Vector(100, 0, 0), idx = 5}
+check("harvest: walks to loot", H() == true and run.task == "pickup")
+pickup = nil
+new_stage()
+enemies = {{x = 300, y = 0, weight = 1}}
+combat_calls = 0
+check("harvest: fights a light crowd", H() == true and combat_calls == 1)
+enemies = {}
+for i = 1, 40 do enemies[#enemies + 1] = {x = 100, y = 0, weight = 3} end
+check("harvest: leaves a crowd too big", H() == false and run.harvest.over)
+enemies = {}
+new_stage()
+HERO.hp = 300
+check("harvest: low HP leaves", H() == false)
+HERO.hp = 1000
+new_stage()
+enemies = {{x = 300, y = 0, weight = 1}}
+check("harvest: active", H() == true)
+tick(18.5)
+check("harvest: time cap", H() == false)
+new_stage()
+peers, rpeers = {{}, {}}, {{}, {}}
+check("harvest: team on the plate, first 6s ok", H() == true)
+tick(6.5)
+check("harvest: team waited 6s -> leave", H() == false)
+peers, rpeers = {}, {}
+new_stage()
+run.encounter = "bonus_rolling_globe"
+check("harvest: skipped on bonus stages", H() == false)
+new_stage()
+ui.harvest.value = false
+check("harvest: switch off", H() == false)
+ui.harvest.value = true
+new_stage()
+run.harvest = {key = -1, since = 0, over = true}
+check("harvest: a new stage re-arms it", H() == true)
+-- enemies far from the exit are not chased
+new_stage()
+enemies = {{x = -5000, y = 0, weight = 1}}
+combat_calls = 0
+H()
+check("harvest: ignores mobs far from the exit", combat_calls == 0)
+enemies = {}
+
+-- ---------- stack & burst: moving half ----------
+local ult = {name = "venomancer_noxious_plague_dc"}
+local have_ult = true
+fight.stack_spell = function() if have_ult then return ult, 300, "unit", 600 end return nil end
+local moves, orders, fsteps = {}, {}, 0
+move_to = function(p) moves[#moves + 1] = p end
+order = function(kind) orders[#orders + 1] = kind end
+fight_step = function() fsteps = fsteps + 1 return false end
+local function creep(x, y, extra)
+	local u = {x = x, y = y, vx = 0, vy = 0, weight = 1, hull = 24, ranged = false, threat = 1, reach = 150}
+	for k, v in pairs(extra or {}) do u[k] = v end
+	return u
+end
+local ring = {}
+for k = 0, 5 do ring[#ring + 1] = creep(450 + math.cos(k * math.pi / 3) * 400, math.sin(k * math.pi / 3) * 400) end
+check("precondition: ring is not a ready pack", threat.stacks(ring, 300, 0, 1)[1].hits < 4)
+HERO.x, HERO.y, HERO.hp = 0, 0, 1000
+GAME_TIME = 5000
+run.gather, run.gather_next = nil, nil
+local r = stack_step(HERO, ring, 1.0, false)
+check("stack: starts pulling", r == true and run.gather and run.gather.phase == "pull")
+check("stack: runs away from the crowd", moves[1] and moves[1].x < -200, moves[1] and moves[1].x)
+check("stack: status", run.task == "gather" and run.detail == S.gather_phase.pull)
+check("stack: quick spells still tried on the run", fsteps >= 1)
+tick(1.2)
+r = stack_step(HERO, ring, 1.0, false)
+check("stack: collapses after pull_time", r == true and run.gather.phase == "collapse")
+check("stack: holds position once", #orders == 1 and orders[1] == ORDER.DOTA_UNIT_ORDER_HOLD_POSITION)
+tick(0.2)
+stack_step(HERO, ring, 1.0, false)
+check("stack: hold not re-sent", #orders == 1)
+tick(1.0)
+r = stack_step(HERO, ring, 1.0, false)
+check("stack: ends after collapse_time", r == false and run.gather == nil and run.gather_next ~= nil)
+check("stack: cooldown", stack_step(HERO, ring, 1.0, false) == false and run.gather == nil)
+tick(9)
+check("stack: after cooldown can gather again", stack_step(HERO, ring, 1.0, false) == true)
+have_ult = false
+check("stack: ult cast ends the gather", stack_step(HERO, ring, 1.0, false) == false and run.gather == nil)
+have_ult = true
+run.gather_next = nil
+local tight = {}
+for k = 1, 6 do tight[#tight + 1] = creep(400 + k * 10, k * 10) end
+check("stack: no run when already tight", stack_step(HERO, tight, 1.0, false) == false and run.gather == nil)
+local boss = {creep(500, 0, {big = true})}
+for _, u in ipairs(ring) do boss[#boss + 1] = u end
+check("stack: no run with a boss", stack_step(HERO, boss, 1.0, false) == false)
+local ranged = {}
+for _, u in ipairs(ring) do ranged[#ranged + 1] = creep(u.x, u.y, {ranged = true}) end
+check("stack: no run against ranged", stack_step(HERO, ranged, 1.0, false) == false)
+check("stack: no run when hurt", stack_step(HERO, ring, 0.4, false) == false)
+check("stack: never during exit rush", stack_step(HERO, ring, 1.0, true) == false)
+ui.stack.value = false
+check("stack: switch off", stack_step(HERO, ring, 1.0, false) == false and fight.STACK.enabled == false)
+ui.stack.value = true
+check("stack: switch syncs the cast gate", (stack_step(HERO, {}, 1.0, false) or true) and fight.STACK.enabled == true)
+check("stack: hold_max from TUNE", fight.STACK.hold_max == TUNE.stack.cast_hold_max)
+-- abort mid-gather when hurt
+run.gather, run.gather_next = nil, nil
+check("stack: starts again", stack_step(HERO, ring, 1.0, false) == true and run.gather ~= nil)
+check("stack: aborts when HP drops", stack_step(HERO, ring, 0.35, false) == false and run.gather == nil)
+-- abort when a hazard lands on us
+run.gather_next = nil
+stack_step(HERO, ring, 1.0, false)
+local saved_d = shared.danger_at
+shared.danger_at = function() return 1 end
+check("stack: aborts in a hazard", stack_step(HERO, ring, 1.0, false) == false and run.gather == nil)
+shared.danger_at = saved_d
+-- the clock going back (new match) clears stale timers
+run.gather_next = GAME_TIME + 5000
+check("stack: stale cooldown from an old match ignored", stack_step(HERO, ring, 1.0, false) == true)
+run.gather.started = GAME_TIME + 100
+stack_step(HERO, ring, 1.0, false)
+check("stack: stale gather from an old match dropped", run.gather == nil or run.gather.started <= GAME_TIME)
+-- game end clears everything keyed on game time
+run.gather_next, run.task_log, run.threat_report_at = 123, {1}, 456
+selfplay.OnGameEnd()
+check("OnGameEnd clears new timers", run.gather_next == nil and run.task_log == nil and run.threat_report_at == nil)
+check("task_age never negative", (function() run.task_since = GAME_TIME + 50 local a = task_age() run.task_since = nil return a == 0 end)())
+
+_G.print = real_print
+real_print(string.format("SELFPLAY TESTS: %d passed, %d failed", passes, fails))
+FAILS = (FAILS or 0) + fails
+end)()
