@@ -805,8 +805,14 @@ local function stage_step(hero)
 				clump_threat = clump_threat + (u.threat or u.weight or 1)
 			end
 		end
+		-- low with a crowd around (not only at the door): get clear first through combat_step's recover
+		local crowd_n = 0
+		for _, u in ipairs(units) do
+			if fight.dist(pos.x, pos.y, u.x, u.y) < 600 then crowd_n = crowd_n + 1 end
+		end
 		local door_camped = (clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp)
 			or clump_threat >= TUNE.rush.camp_crowd
+			or (hp < TUNE.danger.low_hp + 0.05 and crowd_n >= 4)
 		-- Wide boss arenas can be 2500-4000u across: commit to the open exit when boss is dead or lane is clear,
 		-- but never into a camped doorway with hp already falling.
 		local boss_done = run.boss_killed or run.objectives.DefeatBoss == true
@@ -1023,6 +1029,29 @@ local function stage_step(hero)
 					if plates.approach_pickup(hero, hdrop, hinfo, 3.2) then return true end
 				end
 			end
+		end
+	end
+	-- Low on a boss stage with nothing else near: keep out of the boss's reach until healed a bit
+	-- (recover_max at most, then back in for a while). The walk back at 36% got the hero one-shot
+	-- from 1200 by the Morphling automaton at difficulty 5.
+	if is_boss_stage and live_boss_pos and not spot.active then
+		local t, D, hpl = now(), TUNE.danger, hp_frac(hero)
+		if hpl < D.low_hp + 0.1 and t >= (run.boss_heal_next or 0) and #fight.enemies(hero, pos, 700) == 0 then
+			if not run.boss_heal_since then log("low near the boss: keeping away to heal", string.format("%.0f%%", hpl * 100)) end
+			run.boss_heal_since = run.boss_heal_since or t
+		elseif run.boss_heal_since and (hpl >= D.recover_hp or t - run.boss_heal_since > D.recover_max
+			or t < run.boss_heal_since or #fight.enemies(hero, pos, 700) > 0) then
+			run.boss_heal_since, run.boss_heal_next = nil, t + 12
+		end
+		if run.boss_heal_since then
+			set_task("retreat")
+			local away = pos - live_boss_pos
+			local d = away:Length2D()
+			if d > 1 and d < 1500 then
+				local dest = Vector(pos.x + away.x / d * 400, pos.y + away.y / d * 400, pos.z)
+				if GridNav.IsTraversable(dest) then move_to(dest, false) end
+			end
+			return true
 		end
 	end
 	-- Mid-fight boss coin pickup DISABLED (bug: robbed boss DPS, got the hero killed).
@@ -1707,6 +1736,10 @@ local function selfplay_on_update_body()
 					ext.clear_dodge()
 					ext.ignore_until = t + 0.6
 					log("hazard the Dodger keeps us in: stepping out")
+					if t - (run.override_logged or -9) > 2 then
+						run.override_logged = t
+						RUNLOG.event("dodger_override", {enc = run.encounter, hp = hp_frac(hero)})
+					end
 					return
 				end
 			end

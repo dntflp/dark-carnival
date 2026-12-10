@@ -1242,6 +1242,38 @@ function B.is_final_shop()
 	return B.current_round() >= 13
 end
 
+-- Lives left, from the hearts under the hero portraits (a spent one is "LifeHeart Missing").
+-- The shop's own hearts row reads full whatever is left, so it said "2/3" at every purchase.
+-- nil when the row isn't there.
+function B.lives_left()
+	local ok, left = pcall(function()
+		local root = Panorama.GetPanelByName("DotaHud", false)
+		local portraits = root and root:FindChildTraverse("PlayerPortraits")
+		local row = portraits and portraits:FindChildTraverse("LivesHearts")
+		if not row then return nil end
+		local hearts, n = 0, 0
+		for i = 0, row:GetChildCount() - 1 do
+			local h = row:GetChild(i)
+			if h and h:HasClass("LifeHeart") then
+				hearts = hearts + 1
+				if not h:HasClass("Missing") then n = n + 1 end
+			end
+		end
+		return hearts > 0 and n or nil
+	end)
+	return ok and left or nil
+end
+
+-- Buy a life only on the last one: at difficulty 5 topping up after every death took 7200 of
+-- Sniper's ~12000 gold by round 9 and left him with no finished item, so he died again. Full up
+-- in the final shop before Cogliacci and once the build is done.
+function B.life_needed(life, state, v)
+	if B.is_final_shop() then return true end
+	local left = B.lives_left() or (life and life.filled)
+	if not left or left <= 1 then return true end
+	return state ~= nil and B.build_phase(state, v) == "affixes"
+end
+
 function B.is_late_shop()
 	return B.current_round() >= 10
 end

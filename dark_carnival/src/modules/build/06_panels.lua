@@ -1066,6 +1066,9 @@ local function read_specials(counts)
 				filled = total - 1
 			end
 		end
+		-- the portraits know what's left; this row read full at every purchase
+		local left = B.lives_left and B.lives_left()
+		if left then filled = math.min(left, total) end
 		if price and not at_max then specials.life = {price = price, filled = filled, total = total, rect = bounds(life), panel = life, kind = "life"} end
 	end
 

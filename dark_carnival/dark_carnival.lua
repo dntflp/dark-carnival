@@ -13320,7 +13320,10 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 		if here_c - best_c > (evade and 0.25 or (pinched and 0.24 or (easy_pack and 0.85 or 0.45))) then
 			-- Never let kite/evade walk backwards AWAY from an open or about-to-open exit (fixes 1474u -> 3350u drift!)
 			local retreat_from_exit = false
-			local guard_exit = goal ~= nil and (exit_rush or (left ~= nil and left <= 18 and hp >= 0.20) or (corridor_push and easy_pack and hp >= 0.62))
+			-- ...unless low and recovering: then away from the crowd first, the door stays open (beta 11 stood
+			-- 3-4 s at 20% among 12 mobs because every step that didn't close on the door was refused)
+			local guard_exit = goal ~= nil and run.recover_since == nil
+				and (exit_rush or (left ~= nil and left <= 18 and hp >= 0.20) or (corridor_push and easy_pack and hp >= 0.62))
 			if guard_exit then
 				local dest = goal_final or goal
 				local d_now = fight.dist(hx, hy, dest.x, dest.y)
@@ -13336,7 +13339,7 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 			end
 		end
 		-- pressed to a wall with the crowd on the other side: slide along it rather than wait there
-		if evade and mx and not exit_rush and not (goal and left ~= nil and left <= 18 and hp >= 0.20) then
+		if evade and mx and (not exit_rush or run.recover_since) and not (goal and left ~= nil and left <= 18 and hp >= 0.20) then
 			return move(mx, my, "evade")
 		end
 	end
@@ -19676,8 +19679,14 @@ local function stage_step(hero)
 				clump_threat = clump_threat + (u.threat or u.weight or 1)
 			end
 		end
+		-- low with a crowd around (not only at the door): get clear first through combat_step's recover
+		local crowd_n = 0
+		for _, u in ipairs(units) do
+			if fight.dist(pos.x, pos.y, u.x, u.y) < 600 then crowd_n = crowd_n + 1 end
+		end
 		local door_camped = (clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp)
 			or clump_threat >= TUNE.rush.camp_crowd
+			or (hp < TUNE.danger.low_hp + 0.05 and crowd_n >= 4)
 		-- Wide boss arenas can be 2500-4000u across: commit to the open exit when boss is dead or lane is clear,
 		-- but never into a camped doorway with hp already falling.
 		local boss_done = run.boss_killed or run.objectives.DefeatBoss == true
@@ -19894,6 +19903,29 @@ local function stage_step(hero)
 					if plates.approach_pickup(hero, hdrop, hinfo, 3.2) then return true end
 				end
 			end
+		end
+	end
+	-- Low on a boss stage with nothing else near: keep out of the boss's reach until healed a bit
+	-- (recover_max at most, then back in for a while). The walk back at 36% got the hero one-shot
+	-- from 1200 by the Morphling automaton at difficulty 5.
+	if is_boss_stage and live_boss_pos and not spot.active then
+		local t, D, hpl = now(), TUNE.danger, hp_frac(hero)
+		if hpl < D.low_hp + 0.1 and t >= (run.boss_heal_next or 0) and #fight.enemies(hero, pos, 700) == 0 then
+			if not run.boss_heal_since then log("low near the boss: keeping away to heal", string.format("%.0f%%", hpl * 100)) end
+			run.boss_heal_since = run.boss_heal_since or t
+		elseif run.boss_heal_since and (hpl >= D.recover_hp or t - run.boss_heal_since > D.recover_max
+			or t < run.boss_heal_since or #fight.enemies(hero, pos, 700) > 0) then
+			run.boss_heal_since, run.boss_heal_next = nil, t + 12
+		end
+		if run.boss_heal_since then
+			set_task("retreat")
+			local away = pos - live_boss_pos
+			local d = away:Length2D()
+			if d > 1 and d < 1500 then
+				local dest = Vector(pos.x + away.x / d * 400, pos.y + away.y / d * 400, pos.z)
+				if GridNav.IsTraversable(dest) then move_to(dest, false) end
+			end
+			return true
 		end
 	end
 	-- Mid-fight boss coin pickup DISABLED (bug: robbed boss DPS, got the hero killed).
@@ -20578,6 +20610,10 @@ local function selfplay_on_update_body()
 					ext.clear_dodge()
 					ext.ignore_until = t + 0.6
 					log("hazard the Dodger keeps us in: stepping out")
+					if t - (run.override_logged or -9) > 2 then
+						run.override_logged = t
+						RUNLOG.event("dodger_override", {enc = run.encounter, hp = hp_frac(hero)})
+					end
 					return
 				end
 			end
@@ -21998,7 +22034,7 @@ local TEXT = {
 		survivability = "Prefer Tank Items",
 		survivability_tip = "Favors HP, armor, magic resist and lifesteal when auto-buying.",
 		max_lives = "Buy Lives First",
-		max_lives_tip = "Buys missing extra lives before spending gold on items.",
+		max_lives_tip = "Buys a life before items when only one is left; fills up to the maximum in the last shop before Cogliacci and once the build is done.",
 		auto_reroll = "Auto-Reroll",
 		auto_reroll_tip = "Rerolls the shop when spare gold allows and offers are weak.",
 		auto_pin = "Auto-Pin",
@@ -22031,7 +22067,7 @@ local TEXT = {
 		survivability = "Упор в выживаемость",
 		survivability_tip = "Приоритет на HP, броню, резист и вампиризм при авто-закупе.",
 		max_lives = "Сначала жизни",
-		max_lives_tip = "Докупить недостающие жизни до максимума перед покупкой предметов.",
+		max_lives_tip = "Покупает жизнь раньше предметов, когда осталась последняя; до максимума — в последней лавке перед Cogliacci и когда сборка готова.",
 		auto_reroll = "Авто-реролл",
 		auto_reroll_tip = "Обновляет лавку при хорошем запасе золота и слабых слотах.",
 		auto_pin = "Авто-закреп",
@@ -24740,6 +24776,9 @@ local function read_specials(counts)
 				filled = total - 1
 			end
 		end
+		-- the portraits know what's left; this row read full at every purchase
+		local left = B.lives_left and B.lives_left()
+		if left then filled = math.min(left, total) end
 		if price and not at_max then specials.life = {price = price, filled = filled, total = total, rect = bounds(life), panel = life, kind = "life"} end
 	end
 
@@ -26018,6 +26057,38 @@ function B.is_final_shop()
 	return B.current_round() >= 13
 end
 
+-- Lives left, from the hearts under the hero portraits (a spent one is "LifeHeart Missing").
+-- The shop's own hearts row reads full whatever is left, so it said "2/3" at every purchase.
+-- nil when the row isn't there.
+function B.lives_left()
+	local ok, left = pcall(function()
+		local root = Panorama.GetPanelByName("DotaHud", false)
+		local portraits = root and root:FindChildTraverse("PlayerPortraits")
+		local row = portraits and portraits:FindChildTraverse("LivesHearts")
+		if not row then return nil end
+		local hearts, n = 0, 0
+		for i = 0, row:GetChildCount() - 1 do
+			local h = row:GetChild(i)
+			if h and h:HasClass("LifeHeart") then
+				hearts = hearts + 1
+				if not h:HasClass("Missing") then n = n + 1 end
+			end
+		end
+		return hearts > 0 and n or nil
+	end)
+	return ok and left or nil
+end
+
+-- Buy a life only on the last one: at difficulty 5 topping up after every death took 7200 of
+-- Sniper's ~12000 gold by round 9 and left him with no finished item, so he died again. Full up
+-- in the final shop before Cogliacci and once the build is done.
+function B.life_needed(life, state, v)
+	if B.is_final_shop() then return true end
+	local left = B.lives_left() or (life and life.filled)
+	if not left or left <= 1 then return true end
+	return state ~= nil and B.build_phase(state, v) == "affixes"
+end
+
 function B.is_late_shop()
 	return B.current_round() >= 10
 end
@@ -26857,12 +26928,13 @@ local function life_option(life)
 	life.note = string.format(S.why_life, life.filled, life.total)
 	life.tag = string.format("life %d/%d", life.filled or 0, life.total or 0)
 	life.worth = function()
+		local left = B.lives_left() or life.filled
 		if ui.max_lives:Get() then
-			-- Unconditional #1 priority until AtMaxLives on every stage
-			return math.max(50000, (life.price or 0) * 10)
+			-- first when needed (last life, final shop), else items come first
+			return B.life_needed(life) and math.max(50000, (life.price or 0) * 10) or 0
 		end
-		if life.filled <= 1 then return 4000 end
-		return life.filled == 2 and 1150 or 550
+		if left <= 1 then return 4000 end
+		return left == 2 and 1150 or 550
 	end
 	life.apply = function() end
 	return life
@@ -30646,8 +30718,9 @@ local function auto_buy()
 	local life = shop.specials and shop.specials.life
 	local life_key = life and pick_key(life) or "life:0"
 	local want_max_life = ui.max_lives:Get() and life and life.price and life.price > 0 and not buyer.skip[life_key]
+		and B.life_needed(life, shop.state, shop.view)
 	local pick
-	-- Buy missing life immediately when affordable (never freezes the shop when unaffordable!)
+	-- Buy a needed life as soon as it's affordable (never freezes the shop when unaffordable!)
 	if want_max_life and money >= life.price then
 		pick = life
 	end

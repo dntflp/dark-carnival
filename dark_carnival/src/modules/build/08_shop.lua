@@ -328,12 +328,13 @@ local function life_option(life)
 	life.note = string.format(S.why_life, life.filled, life.total)
 	life.tag = string.format("life %d/%d", life.filled or 0, life.total or 0)
 	life.worth = function()
+		local left = B.lives_left() or life.filled
 		if ui.max_lives:Get() then
-			-- Unconditional #1 priority until AtMaxLives on every stage
-			return math.max(50000, (life.price or 0) * 10)
+			-- first when needed (last life, final shop), else items come first
+			return B.life_needed(life) and math.max(50000, (life.price or 0) * 10) or 0
 		end
-		if life.filled <= 1 then return 4000 end
-		return life.filled == 2 and 1150 or 550
+		if left <= 1 then return 4000 end
+		return left == 2 and 1150 or 550
 	end
 	life.apply = function() end
 	return life

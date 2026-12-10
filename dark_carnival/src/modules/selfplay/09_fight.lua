@@ -1473,7 +1473,10 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 		if here_c - best_c > (evade and 0.25 or (pinched and 0.24 or (easy_pack and 0.85 or 0.45))) then
 			-- Never let kite/evade walk backwards AWAY from an open or about-to-open exit (fixes 1474u -> 3350u drift!)
 			local retreat_from_exit = false
-			local guard_exit = goal ~= nil and (exit_rush or (left ~= nil and left <= 18 and hp >= 0.20) or (corridor_push and easy_pack and hp >= 0.62))
+			-- ...unless low and recovering: then away from the crowd first, the door stays open (beta 11 stood
+			-- 3-4 s at 20% among 12 mobs because every step that didn't close on the door was refused)
+			local guard_exit = goal ~= nil and run.recover_since == nil
+				and (exit_rush or (left ~= nil and left <= 18 and hp >= 0.20) or (corridor_push and easy_pack and hp >= 0.62))
 			if guard_exit then
 				local dest = goal_final or goal
 				local d_now = fight.dist(hx, hy, dest.x, dest.y)
@@ -1489,7 +1492,7 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 			end
 		end
 		-- pressed to a wall with the crowd on the other side: slide along it rather than wait there
-		if evade and mx and not exit_rush and not (goal and left ~= nil and left <= 18 and hp >= 0.20) then
+		if evade and mx and (not exit_rush or run.recover_since) and not (goal and left ~= nil and left <= 18 and hp >= 0.20) then
 			return move(mx, my, "evade")
 		end
 	end

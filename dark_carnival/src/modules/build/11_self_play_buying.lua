@@ -2553,8 +2553,9 @@ local function auto_buy()
 	local life = shop.specials and shop.specials.life
 	local life_key = life and pick_key(life) or "life:0"
 	local want_max_life = ui.max_lives:Get() and life and life.price and life.price > 0 and not buyer.skip[life_key]
+		and B.life_needed(life, shop.state, shop.view)
 	local pick
-	-- Buy missing life immediately when affordable (never freezes the shop when unaffordable!)
+	-- Buy a needed life as soon as it's affordable (never freezes the shop when unaffordable!)
 	if want_max_life and money >= life.price then
 		pick = life
 	end

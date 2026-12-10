@@ -185,7 +185,10 @@ def report(runs):
         manual = sum(e.get("tasks", {}).get("dodge_manual", 0) for e in ends)
         alltime = sum(sum((e.get("tasks") or {}).values()) for e in ends) or 1
         zone = sum(e.get("tasks", {}).get("evade_zone", 0) for e in ends)
-        out.append("- player steering: %.0f s of %.0f (%d%%); stepping out of hazards: %.0f s" % (manual, alltime, round(100 * manual / alltime), zone))
+        overrides = Counter(str(e.get("enc", "?")) for r in runs for e in r["events"] if e["t"] == "dodger_override")
+        out.append("- player steering: %.0f s of %.0f (%d%%); stepping out of hazards: %.0f s; taken from the Dodger: %d%s" % (
+            manual, alltime, round(100 * manual / alltime), zone, sum(overrides.values()),
+            (" (" + ", ".join("%s %d" % kv for kv in overrides.most_common(4)) + ")") if overrides else ""))
         out.append("")
 
     # --- stars from the round summary screen

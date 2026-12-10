@@ -3,6 +3,22 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.12
+
+### Русский
+- Жизни больше не съедают всё золото: бот покупает жизнь раньше предметов, только когда осталась последняя; до максимума — в последней лавке перед Cogliacci и когда сборка готова. На сложности 5 Снайпер к 9-му раунду потратил на жизни 7200 золота и остался без единого готового предмета
+- Лавка считает жизни по сердцам у портретов: свой ряд сердец в лавке всегда показывал «2 из 3»
+- На низком HP в толпе бот больше не рвётся к открытому выходу и не стоит на месте: сначала отходит от толпы, дверь не закроется
+- На этапе с боссом на низком HP, если рядом никого, бот держится от босса подальше и подлечивается (до 8 с), а не идёт к нему
+- Журнал: сколько раз бот забрал управление у доджера
+
+### English
+- Lives no longer eat all the gold: the bot buys a life before items only when one is left; it fills up in the last shop before Cogliacci and once the build is done. At difficulty 5 Sniper had spent 7200 gold on lives by round 9 and had not one finished item
+- The shop counts lives by the hearts under the portraits: its own row of hearts always read "2 of 3"
+- Low on health in a crowd the bot no longer pushes for the open exit or freezes there: it gets clear of the crowd first, the door stays open
+- Low on health on a boss stage with nobody else near, the bot keeps away from the boss to heal a bit (up to 8 s) instead of walking up to it
+- Run log: how many times the bot took over from the Dodger
+
 ## 0.1.0-beta.11
 
 ### Русский
