@@ -2,18 +2,21 @@
 -- the last download is cached next to the scripts, so it works offline
 local JSON = __require("assets.JSON")
 
-local REPO = "madonchik123/dc-build-brain"
-local BRANCH = "dc-brain-data"
-local MIRRORS = {
-	"https://raw.githubusercontent.com/" .. REPO .. "/" .. BRANCH .. "/game/%s",
-	"https://fastly.jsdelivr.net/gh/" .. REPO .. "@" .. BRANCH .. "/game/%s",
-	"https://cdn.jsdelivr.net/gh/" .. REPO .. "@" .. BRANCH .. "/game/%s",
+-- Our copy first (the `stats` branch, refreshed hourly by .github/workflows/sync-stats.yml), the
+-- original dc-build-brain data as the fallback. Both have the same layout: version.txt, game/...
+local SOURCES = {
+	{repo = "dntflp/dark-carnival", branch = "stats"},
+	{repo = "madonchik123/dc-build-brain", branch = "dc-brain-data"},
 }
-local ROOT_MIRRORS = {
-	"https://raw.githubusercontent.com/" .. REPO .. "/" .. BRANCH .. "/%s",
-	"https://fastly.jsdelivr.net/gh/" .. REPO .. "@" .. BRANCH .. "/%s",
-	"https://cdn.jsdelivr.net/gh/" .. REPO .. "@" .. BRANCH .. "/%s",
-}
+local MIRRORS, ROOT_MIRRORS = {}, {}
+for _, src in ipairs(SOURCES) do
+	for _, tpl in ipairs({"https://raw.githubusercontent.com/%s/%s/", "https://fastly.jsdelivr.net/gh/%s@%s/",
+		"https://cdn.jsdelivr.net/gh/%s@%s/"}) do
+		local base = string.format(tpl, src.repo, src.branch)
+		MIRRORS[#MIRRORS + 1] = base .. "game/%s"
+		ROOT_MIRRORS[#ROOT_MIRRORS + 1] = base .. "%s"
+	end
+end
 -- below this many games at the player's difficulty, the all-difficulty numbers are shown instead
 local MIN_GAMES = 12
 local DIFFICULTY = {"Clown", "Joker", "Jester", "Harlequin", "Puppet King", "Insanity"}

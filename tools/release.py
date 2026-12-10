@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Cut a Dark Carnival release.
 
-    python3 tools/release.py 0.1.0-beta          prepare: version, build, tests, latest.json, commit, tag
+    python3 tools/release.py 0.1.0-beta          prepare: hero plans from fresh stats, version, build,
+                                                 tests, latest.json, commit, tag
     python3 tools/release.py 0.1.0-beta --push   ...then push the tag, push main, create the GitHub Release
 
 The notes come from CHANGELOG.md, section "## <version>", with "### Русский" and "### English"
@@ -19,6 +20,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEADER = REPO_ROOT / "dark_carnival" / "src" / "header.lua"
+PLAN = REPO_ROOT / "dark_carnival" / "src" / "assets" / "dc_hero_plan.lua"
 BUNDLE = REPO_ROOT / "dark_carnival" / "dark_carnival.lua"
 BUNDLE_REL = "dark_carnival/dark_carnival.lua"
 MANIFEST = REPO_ROOT / "latest.json"
@@ -96,7 +98,7 @@ def main():
     if run("git", "rev-parse", "--abbrev-ref", "HEAD", capture=True).strip() != "main":
         die("release from the main branch")
     dirty = [l[3:] for l in run("git", "status", "--porcelain", capture=True).splitlines()
-             if l[3:] not in ("CHANGELOG.md",) and not l.startswith("??")]
+             if l[3:] not in ("CHANGELOG.md", "dark_carnival/src/assets/dc_hero_plan.lua") and not l.startswith("??")]
     if dirty:
         die("uncommitted changes besides CHANGELOG.md: " + ", ".join(dirty))
     notes, notes_md = notes_for(version)
@@ -107,6 +109,10 @@ def main():
     if n != 1:
         die("DC_VERSION line not found in " + str(HEADER))
     HEADER.write_text(header, encoding="utf-8")
+    # hero plans from the latest replay stats; offline, the release ships the plans it has
+    r = subprocess.run([sys.executable, "tools/sync_stats.py", "--plan"], cwd=REPO_ROOT, text=True)
+    if r.returncode != 0:
+        print("release: hero plans not refreshed (stats unreachable), keeping the current ones")
     run(sys.executable, "tools/build.py")
     if shutil.which("node") and (TESTS / "node_modules").exists():
         run("node", "run.js", str(BUNDLE), cwd=TESTS)
@@ -127,7 +133,7 @@ def main():
     }
     MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    run("git", "add", str(HEADER.relative_to(REPO_ROOT)), BUNDLE_REL, "latest.json", "CHANGELOG.md")
+    run("git", "add", str(HEADER.relative_to(REPO_ROOT)), str(PLAN.relative_to(REPO_ROOT)), BUNDLE_REL, "latest.json", "CHANGELOG.md")
     run("git", "commit", "-m", "Release %s\n\n%s" % (label(version), notes_md))
     run("git", "tag", "-a", tag, "-m", "Dark Carnival " + label(version))
     if not push:

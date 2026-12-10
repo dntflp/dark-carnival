@@ -117,6 +117,20 @@ HTTP.Request = function(method, url, opts, cb) cb({code = 200, response = "MANIF
 U.check(true)
 check("manifest without checksum ignored", U.manifest == nil and U.state == "error", U.state)
 
+-- ---------- replay stats: our mirror first, the original as the fallback ----------
+local urls = {}
+HTTP.Request = function(method, url, opts, cb) urls[#urls + 1] = url cb({code = 404}) return true end
+local STATS = __require("assets.dc_stats")
+STATS.load_index()
+local first_orig
+for i, u in ipairs(urls) do if u:find("madonchik123", 1, true) and u:find("index.json", 1, true) then first_orig = first_orig or i end end
+check("stats: our mirror is asked first", urls[1] and urls[1]:find("dntflp/dark-carnival", 1, true) ~= nil, urls[1])
+check("stats: mirror path layout", urls[1] and (urls[1]:find("/stats/version.txt", 1, true) or urls[1]:find("@stats/version.txt", 1, true)) ~= nil, urls[1])
+check("stats: falls back to the original when the mirror fails", first_orig ~= nil)
+local idx_urls = {}
+for _, u in ipairs(urls) do if u:find("index.json", 1, true) then idx_urls[#idx_urls + 1] = u end end
+check("stats: 3 mirror URLs then 3 original URLs for a file", #idx_urls == 6 and idx_urls[1]:find("dntflp", 1, true) and idx_urls[4]:find("madonchik123", 1, true), #idx_urls)
+
 print(string.format("UPDATER TESTS: %d passed, %d failed", passes, fails))
 FAILS = (FAILS or 0) + fails
 end)()
