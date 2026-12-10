@@ -60,11 +60,22 @@ function gate.stage_turn()
 		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
 		local prof = {}
 		for k, v in pairs(st.prof) do prof[k] = math.floor(v * 10 + 0.5) / 10 end
+		-- the three tasks with the slowest think, and how slow
+		local slow = {}
+		for k, v in pairs(st.slow) do slow[#slow + 1] = {task = k, ms = math.floor(v * 10 + 0.5) / 10} end
+		table.sort(slow, function(a, b) return a.ms > b.ms end)
+		for i = #slow, 4, -1 do slow[i] = nil end
 		RUNLOG.event("stage_end", {enc = st.enc ~= "" and st.enc or run.encounter, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
 			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
-			hurt = RUNLOG.take_hurt(8), tick_ms = prof, lives = gate.read_lives()})
+			hurt = RUNLOG.take_hurt(8), tick_ms = prof, slow = slow, lives = gate.read_lives()})
 	end
-	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0, prof = {}}
+	-- enc is filled in as the stage goes (the new stage's name comes in after this turn)
+	run.stage_stats = {enc = "", at = t, deaths = 0, tasks = {}, think = 0, prof = {}, slow = {}}
+end
+
+-- the stage's name, as the stage goes: the last one seen before it ends is the one it gets
+function gate.seen_encounter()
+	if run.stage_stats and run.encounter and run.encounter ~= "" then run.stage_stats.enc = run.encounter end
 end
 
 -- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
@@ -189,38 +200,47 @@ function gate.dump(root, max)
 	return out
 end
 
--- The lives row under the hero portraits: hearts in it, and how many look spent (a class that says
--- empty/lost/used). A first reading: the run log shows whether these classes are the right ones.
+-- The lives row under the hero portraits (the shop has a LivesHearts row of its own, found first
+-- by id, which is what beta 9 read): its hearts, how many are spent, and the classes seen on
+-- them so the log shows what a spent heart looks like here. The shop marks one "Missing".
 function gate.read_lives()
-	local row = hud_panel("LivesHearts")
-	if not row then return nil end
-	local hearts, spent = 0, 0
+	local portraits = hud_panel("PlayerPortraits")
+	local ok_r, row = pcall(function() return portraits and portraits:FindChildTraverse("LivesHearts") end)
+	if not (ok_r and row) then return nil end
+	local hearts, spent, kinds = 0, 0, {}
 	for _, n in ipairs(gate.dump(row, 40)) do
-		local cls = (n.cls or ""):lower()
-		if n.d > 0 and (cls:find("lifeheart", 1, true) or cls:find("livesicon", 1, true)) then
+		local cls = n.cls or ""
+		local lc = cls:lower()
+		if n.d == 1 and (lc:find("lifeheart", 1, true) or lc:find("livesicon", 1, true)) then
 			hearts = hearts + 1
-			if cls:find("empty", 1, true) or cls:find("lost", 1, true) or cls:find("used", 1, true)
-				or cls:find("inactive", 1, true) or cls:find("dead", 1, true) then
+			kinds[cls] = (kinds[cls] or 0) + 1
+			if lc:find("missing", 1, true) or lc:find("empty", 1, true) or lc:find("lost", 1, true)
+				or lc:find("used", 1, true) or lc:find("dead", 1, true) then
 				spent = spent + 1
 			end
 		end
 	end
-	return {hearts = hearts, spent = spent}
+	return {hearts = hearts, spent = spent, kinds = kinds}
 end
 
--- The round summary screen: once per showing, every row's texts and its stars (SummaryStar,
--- "Achieved" when earned), so the log tells what the stars are given for.
+-- The round summary: once each time it shows, every row's texts and its stars (SummaryStar,
+-- "Achieved" when earned), so the log tells what the stars are given for. The panel reports
+-- itself visible all match long; what tells it is up is the RoundComplete class on the HUD root.
+-- Read 2.5 s in, once the rows have animated in.
 function gate.read_summary()
-	local panel = hud_panel("RoundSummary")
-	local ok_v, vis = pcall(function() return panel and panel:IsVisible() end)
-	if not (ok_v and vis) then
-		run.summary_seen = false
+	local game_hud = hud_panel("DarkCarnivalGameHUD")
+	local ok_c, up = pcall(function() return game_hud and game_hud:HasClass("RoundComplete") end)
+	if not (ok_c and up) then
+		run.summary_seen, run.summary_due = false, nil
 		return
 	end
 	if run.summary_seen then return end
-	run.summary_seen = true
+	run.summary_due = run.summary_due or now() + 2.5
+	if now() < run.summary_due and run.summary_due - now() < 10 then return end
+	local panel = hud_panel("RoundSummary")
+	if not panel then return end
 	local rows, cur = {}, nil
-	for _, n in ipairs(gate.dump(panel, 200)) do
+	for _, n in ipairs(gate.dump(panel, 300)) do
 		if n.id and (n.id:match("^MainRow%d") or n.id:match("^BonusRow%d") or n.id:match("TotalRow")) then
 			cur = {row = n.id, texts = {}, stars = 0, earned = 0}
 			rows[#rows + 1] = cur
@@ -234,7 +254,9 @@ function gate.read_summary()
 			end
 		end
 	end
-	RUNLOG.event("round_summary", {enc = run.encounter, round = shared.round_num, rows = rows})
+	if #rows == 0 then return end
+	run.summary_seen = true
+	RUNLOG.event("round_summary", {enc = run.encounter, round = shared.round_num, rows = rows, lives = gate.read_lives()})
 end
 
 -- objective type -> done, straight from the stage list classes
@@ -682,10 +704,13 @@ end
 -- Debug ledger of what hurts us, by attacker and spell; printed with the beat and reset there.
 -- Damage taken, by attacker and spell: into the run log (deaths, stage summary) and the debug ledger.
 function selfplay.OnEntityHurt(data)
-	local logging, debug = RUNLOG.active(), ui.debug:Get()
-	if not (logging or debug) or not data or not data.target or not data.damage then return end
+	if not data or not data.target or not data.damage then return end
 	local hero = Heroes.GetLocal()
 	if not hero or Entity.GetIndex(data.target) ~= Entity.GetIndex(hero) then return end
+	-- the burn rate the fight judges health by
+	threat.took(data.damage)
+	local logging, debug = RUNLOG.active(), ui.debug:Get()
+	if not (logging or debug) then return end
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src

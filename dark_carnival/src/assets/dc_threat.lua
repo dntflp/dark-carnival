@@ -2,10 +2,11 @@
 --   1. where each enemy will be: three motion models per unit, and the bot keeps score of how
 --      far off each one was, per unit type, so aiming uses whichever is really closest;
 --   2. how dangerous a spot is: a pressure field from every enemy's reach and threat, at a
---      moment in the future, plus telegraphed hazard zones (shared.danger_at when nobody else
---      provides it);
+--      moment in the future, plus hazard zones from enemy thinkers and spell wind-ups
+--      (shared.danger_at when nobody else provides it) and the way out of them;
 --   3. where enemies bunch up: packs ("stacks") and whether a pack is still tightening, so big
---      AoE spells wait for the pack instead of firing into the first three creeps.
+--      AoE spells wait for the pack instead of firing into the first three creeps;
+--   4. how fast the hero is losing health, so the fight judges health by where it is heading.
 local T = {}
 
 local shared = __require("assets.dc_shared")
@@ -20,6 +21,15 @@ T.CFG = {
 	hazard_margin = 40,     -- hazard circles count this much bigger than they are
 	cast_hazard_min_r = 150, -- smaller no-target casts are not worth walking around
 	hazard_scan = 1800,     -- only enemies this close to us are checked for wind-ups
+	thinker_min_r = 100,    -- a thinker's spell radius outside these is not taken as its zone
+	thinker_max_r = 700,
+	strip_min_half = 110,   -- half-width of an aimed spell's strip when its width can't be read
+	strip_max_half = 400,
+	strip_min_len = 300,    -- length of the strip when the cast range can't be read
+	strip_max_len = 1400,
+	escape_reach = 720,     -- how far to look for ground out of the hazards
+	burn_window = 2,        -- seconds of damage taken that set the burn rate
+	burn_ahead = 1.5,       -- health is judged this many seconds ahead at that rate
 }
 
 local function now() return GameRules.GetGameTime() end
@@ -267,26 +277,116 @@ end
 --#endregion
 
 --#region Hazards
--- Telegraphed zones to stay out of: enemies winding up a no-target AoE around themselves, plus
--- hazard thinkers registered by name. Unknown enemy thinkers are reported once (T.on_unknown)
--- so their names can be added to THINKERS instead of guessing which ones hurt.
-local THINKERS = {} -- modifier name -> radius
+-- Ground to stay off, rebuilt once per callback from what the enemies are doing:
+--   * enemy thinkers (telegraphs and pools): the radius of the spell that made them, else the one
+--     in THINKERS. Every enemy thinker is reported once (T.on_unknown) with what could be read, so
+--     the estimated radii can be replaced with real ones;
+--   * an enemy winding up a spell: a no-target AoE is a circle around it, an aimed spell a strip
+--     from it along its facing, as long as the cast range and as wide as the spell.
+-- A hazard is a circle {x, y, r} or a strip {x, y, x2, y2, r} (r: half its width).
+
+-- modifier name -> radius, for when the spell's own radius can't be read (it reads 0 for several
+-- of them). "estimate": not measured yet.
+local THINKERS = {
+	modifier_giant_clown_melee_smash_thinker = 225, -- the giga clowns' jump smash makes it too, at 375
+	modifier_pie_target_thinker = 275,
+	modifier_monkey_king_spring_thinker = 415,
+	modifier_dark_carnival_monkey_king_spring_telegraph = 415,
+	modifier_dark_carnival_cosmic_jelly_acid_pool = 330,
+	modifier_dark_carnival_undying_clown_decay_thinker = 345,
+	modifier_ringmaster_whoopee_cushion_thinker = 250, -- estimate
+	modifier_dark_carnival_cogliacci_whoopee_cloud = 250, -- estimate
+	modifier_dark_carnival_cogliacci_wheel_of_wonder_thinker = 300, -- estimate
+	modifier_dark_carnival_elite_meteoric_thinker = 275, -- estimate
+	modifier_dark_carnival_elite_shock_bolt_thinker = 200, -- estimate
+}
+-- enemy thinkers that aren't ground to keep off: map-wide effects and markers
+local NOT_HAZARD = {
+	modifier_dark_carnival_cosmic_roshan_roar_thinker = true, -- radius 5000: the whole map
+	modifier_jack_in_the_box_dummy_thinker = true,
+	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
+}
 local hazards, hazards_gen = {}, -1
 local reported = {}
+local radius_cache = {} -- ability name -> radius read from it
 
 -- set by self-play to its debug log
 T.on_unknown = nil
 
-local function special_radius(ability)
+local function special(ability, keys)
 	local level = math.max(1, Ability.GetLevel(ability))
-	for _, key in ipairs({"radius", "aoe_radius", "area_of_effect", "impact_radius", "damage_radius", "slam_radius"}) do
+	for _, key in ipairs(keys) do
 		local v = Ability.GetLevelSpecialValueFor(ability, key, level)
 		if v and v > 0 then return v end
 	end
 	return 0
 end
 
-local NO_TARGET = 4
+local RADIUS_KEYS = {"radius", "aoe_radius", "area_of_effect", "impact_radius", "damage_radius", "slam_radius",
+	"smash_radius", "jump_radius", "explosion_radius", "splash_radius"}
+local WIDTH_KEYS = {"width", "line_width", "end_width", "wave_width", "start_width", "start_radius", "end_radius"}
+local LENGTH_KEYS = {"distance", "length", "range", "travel_distance", "max_distance"}
+
+local function special_radius(ability)
+	return special(ability, RADIUS_KEYS)
+end
+
+local NO_TARGET, UNIT_TARGET, POINT = 4, 8, 16
+local function has(flags, bit) return flags % (bit * 2) >= bit end
+
+-- a thinker's radius: its spell's (cached by name), else the THINKERS entry; nil when unknown
+local function thinker_radius(m, mn)
+	local r = 0
+	pcall(function()
+		local ab = Modifier.GetAbility(m)
+		if not ab then return end
+		local name = Ability.GetName(ab) or ""
+		r = radius_cache[name]
+		if not r then
+			r = special_radius(ab)
+			radius_cache[name] = r
+		end
+	end)
+	if r >= T.CFG.thinker_min_r and r <= T.CFG.thinker_max_r then return r end
+	return THINKERS[mn]
+end
+
+local function report(m, mn)
+	reported[mn] = true
+	-- everything that helps register it: its spell's radius, how long it lasts, who made it
+	local info = {}
+	pcall(function()
+		local ab = Modifier.GetAbility(m)
+		if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
+	end)
+	pcall(function() info.duration = Modifier.GetDuration(m) end)
+	pcall(function()
+		local c = Modifier.GetCaster(m)
+		info.caster = c and NPC.GetUnitName(c) or nil
+	end)
+	info.known_r = THINKERS[mn]
+	if T.on_unknown then T.on_unknown(mn, info) end
+end
+
+-- the zone a spell being wound up will hit, or nil (single-target spells can't be stepped out of)
+local function windup_hazard(npc, p, ab)
+	local flags = Ability.GetBehavior(ab, false) or 0
+	local r = special_radius(ab)
+	if not has(flags, UNIT_TARGET) and not has(flags, POINT) then
+		if has(flags, NO_TARGET) and r >= T.CFG.cast_hazard_min_r then return {x = p.x, y = p.y, r = r} end
+		return nil
+	end
+	local w = special(ab, WIDTH_KEYS)
+	if r <= 0 and w <= 0 and not has(flags, POINT) then return nil end
+	local ok_f, fwd = pcall(function() return Entity.GetRotation(npc):GetForward() end)
+	if not ok_f or not fwd then return nil end
+	local range = Ability.GetCastRange(ab) or 0
+	if range <= 0 then range = special(ab, LENGTH_KEYS) end
+	local C = T.CFG
+	local half = math.min(C.strip_max_half, math.max(w / 2, r, C.strip_min_half))
+	local len = math.max(C.strip_min_len, math.min(C.strip_max_len, range + r))
+	return {x = p.x, y = p.y, x2 = p.x + fwd.x * len, y2 = p.y + fwd.y * len, r = half}
+end
 
 local function rebuild_hazards()
 	hazards_gen, hazards = __world.gen, {}
@@ -302,36 +402,18 @@ local function rebuild_hazards()
 			elseif NPC.GetUnitName(npc) == "npc_dota_thinker" then
 				for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
 					local mn = Modifier.GetName(m) or ""
-					local r = THINKERS[mn]
-					if r then
-						hazards[#hazards + 1] = {x = p.x, y = p.y, r = r}
-					elseif not reported[mn] and mn ~= "" then
-						reported[mn] = true
-						-- everything that helps register it later: its spell's radius, how long it lasts, who made it
-						local info = {}
-						pcall(function()
-							local ab = Modifier.GetAbility(m)
-							if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
-						end)
-						pcall(function() info.duration = Modifier.GetDuration(m) end)
-						pcall(function()
-							local c = Modifier.GetCaster(m)
-							info.caster = c and NPC.GetUnitName(c) or nil
-						end)
-						info.x, info.y = math.floor(p.x), math.floor(p.y)
-						if T.on_unknown then T.on_unknown(mn, info) end
+					if mn ~= "" and not NOT_HAZARD[mn] then
+						local r = thinker_radius(m, mn)
+						if r then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+						if not reported[mn] then report(m, mn) end
 					end
 				end
 			else
-				-- winding up a no-target spell: its radius around the caster is about to get hit
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)
 					if ab and Ability.IsInAbilityPhase(ab) then
-						local flags = Ability.GetBehavior(ab, false) or 0
-						if flags % (NO_TARGET * 2) >= NO_TARGET then
-							local r = special_radius(ab)
-							if r >= T.CFG.cast_hazard_min_r then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
-						end
+						local h = windup_hazard(npc, p, ab)
+						if h then hazards[#hazards + 1] = h end
 						break
 					end
 				end
@@ -340,16 +422,45 @@ local function rebuild_hazards()
 	end
 end
 
+local function hazard_dist(x, y, h)
+	if not h.x2 then return dist(x, y, h.x, h.y) end
+	local dx, dy = h.x2 - h.x, h.y2 - h.y
+	local l2 = dx * dx + dy * dy
+	local s = l2 > 0 and math.max(0, math.min(1, ((x - h.x) * dx + (y - h.y) * dy) / l2)) or 0
+	return dist(x, y, h.x + dx * s, h.y + dy * s)
+end
+
 -- 1 inside a known hazard zone, 0 outside (the scale shared.danger_at callers expect)
 function T.hazard_at(x, y)
 	if hazards_gen ~= __world.gen then rebuild_hazards() end
 	for _, h in ipairs(hazards) do
-		if dist(x, y, h.x, h.y) <= h.r + T.CFG.hazard_margin then return 1 end
+		if hazard_dist(x, y, h) <= h.r + T.CFG.hazard_margin then return 1 end
 	end
 	return 0
 end
 
--- register a thinker modifier as a hazard of radius r (from the names T.on_unknown reported)
+-- The nearest ground out of every hazard from (x, y): rings of 12 directions, 90 units apart, out
+-- to escape_reach; on the first ring that has one, the spot with the least enemy pressure from
+-- `list`. `ok(px, py)` vetoes spots (walls). nil when (x, y) is safe or nothing near is.
+---@return number|nil x, number y
+function T.escape(list, x, y, ok)
+	if T.hazard_at(x, y) <= 0 then return nil end
+	for step = 90, T.CFG.escape_reach, 90 do
+		local bx, by, bp
+		for i = 0, 11 do
+			local a = i / 12 * math.pi * 2
+			local px, py = x + math.cos(a) * step, y + math.sin(a) * step
+			if T.hazard_at(px, py) <= 0 and (not ok or ok(px, py)) then
+				local p = T.pressure(list or {}, px, py, 0.3)
+				if not bp or p < bp then bx, by, bp = px, py, p end
+			end
+		end
+		if bx then return bx, by end
+	end
+	return nil
+end
+
+-- register a thinker modifier as a hazard of radius r
 function T.add_thinker(modifier_name, r)
 	THINKERS[modifier_name] = r
 end
@@ -361,6 +472,40 @@ function T.install()
 		shared.danger_at = T.hazard_at
 		shared.danger_from_threat = true
 	end
+end
+--#endregion
+
+--#region Damage taken
+-- What the local hero took lately, so health is judged by where it is heading, not only where
+-- it is: at difficulty 5 a pack takes 60% in two seconds, faster than a 40% retreat line reacts.
+local took = {} -- {t, amount}, oldest first
+
+function T.took(amount)
+	if type(amount) ~= "number" or amount <= 0 then return end
+	took[#took + 1] = {t = now(), amount = amount}
+	if #took > 200 then table.remove(took, 1) end
+end
+
+-- damage per second over the last `window` seconds
+function T.burn(window)
+	window = window or T.CFG.burn_window
+	local t, sum = now(), 0
+	for i = #took, 1, -1 do
+		local e = took[i]
+		if e.t > t + 0.5 then
+			took = {} -- the clock went back: a new match
+			return 0
+		end
+		if t - e.t > window then break end
+		sum = sum + e.amount
+	end
+	return sum / window
+end
+
+-- health in `ahead` seconds if the damage keeps coming as it has (never below 0)
+function T.health_ahead(hero, ahead)
+	local hp = Entity.GetHealth(hero) or 0
+	return math.max(0, hp - T.burn() * (ahead or T.CFG.burn_ahead))
 end
 --#endregion
 

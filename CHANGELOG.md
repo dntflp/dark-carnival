@@ -3,6 +3,26 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.10
+
+### Русский
+- Бот сам выходит из опасных зон: раньше он ждал, что его выведет уклонятор Umbrella, а тот не знает спелов карнавала (пироги катапульт, удары клоунов, лужи, колесо Cogliacci)
+- Зоны берутся из радиуса самого спела, а для известных зон без радиуса — из таблицы; замах прицельного спела (волна, линия) — полоса перед врагом
+- Здоровье оценивается с учётом входящего урона: если пачка снимает 60% за две секунды, бот отходит сразу, а не на 40%
+- На низком HP бот выходит из боя и держится в стороне, пока не подлечится (не дольше 8 с); порог зависит от профиля
+- Не лутает, пока по нему идёт сильный урон
+- Журнал: жизни читаются у портретов, а не в лавке; итоги раунда со звёздами записываются каждый раунд; этапы подписаны своим именем; видно, какая задача тормозит
+- Анализатор отделяет смерти бота от смертей, когда игрок вёл героя сам
+
+### English
+- The bot steps out of hazard zones itself: before, it waited for Umbrella's Dodger, which doesn't know the carnival's spells (catapult pies, clown smashes, pools, Cogliacci's wheel)
+- A zone takes its spell's own radius, else a table entry for known zones with no readable radius; an aimed spell being wound up (a wave, a line) is a strip in front of the enemy
+- Health is judged with the damage coming in: when a pack takes 60% in two seconds the bot backs off at once, not at 40%
+- At low health the bot leaves the fight and keeps away until healed a bit (8 s at most); the line depends on the profile
+- No looting while taking heavy damage
+- Run log: lives are read under the portraits, not in the shop; the round summary with its stars is logged every round; stages carry their own name; the slow task is shown
+- The analyzer tells the bot's own deaths from those with the player steering
+
 ## 0.1.0-beta.9
 
 ### Русский

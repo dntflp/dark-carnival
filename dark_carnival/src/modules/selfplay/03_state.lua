@@ -56,6 +56,9 @@ local TUNE = {
 		cooldown = 8,       -- before the next gather
 		cast_hold_max = 3.0, -- how long a ready ult may wait for the pack (fight.STACK.hold_max)
 	},
+	-- health judged by where the damage coming in takes it (threat.health_ahead); at low_hp with
+	-- enemies around the hero breaks off and keeps away until recover_hp or recover_max seconds
+	danger = {low_hp = 0.30, recover_hp = 0.50, recover_max = 8},
 	-- enemy positions are judged this far ahead when picking where to stand while kiting
 	kite_ahead = 0.35,
 	-- running for an open exit
@@ -78,6 +81,7 @@ local PROFILES = {
 		stack = {min_units = 6, hp_min = 0.65, hp_abort = 0.50, cast_hold_max = 2.0},
 		boss_coins = {hp_min = 0.40},
 		post_round_loot = {hp_min = 0.50},
+		danger = {low_hp = 0.38, recover_hp = 0.60},
 	},
 	[1] = {}, -- Balanced
 	[2] = { -- Farm
@@ -85,6 +89,7 @@ local PROFILES = {
 		stack = {min_units = 4, hp_min = 0.40, hp_abort = 0.30, cast_hold_max = 3.5},
 		boss_coins = {window = 14, radius = 2800, hp_min = 0.20},
 		post_round_loot = {window = 8, radius = 2000},
+		danger = {low_hp = 0.26, recover_hp = 0.45},
 	},
 }
 local TUNE_BASE = {}
@@ -134,7 +139,7 @@ local TASK_LOG_N = 16
 local FLAP_WINDOW, FLAP_COUNT = 3.0, 6
 -- labels of the same fight: switching between them is not flapping
 local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true, boss = true, arena = true, hunt = true,
-	pull = true, cornered = true, breakout = true, gather = true}
+	pull = true, cornered = true, breakout = true, gather = true, evade_zone = true}
 
 local function task_age()
 	return math.max(0, now() - (run.task_since or now()))

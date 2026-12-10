@@ -38,7 +38,13 @@ GameRules = setmetatable({GetGameTime = function() return GAME_TIME end}, {__ind
 Engine = setmetatable({GetCheatDirectory = function() return "C:/umbrella/" end, IsInGame = function() return false end,
 	GetLevelNameShort = function() return "dota" end}, {__index = function() return function() end end})
 Enum = setmetatable({}, {__index = function(t, k) local s = setmetatable({}, {__index = function(_, kk) return 1 end}); rawset(t, k, s); return s end})
-Vector = function(x, y, z) return {x = x or 0, y = y or 0, z = z or 0} end
+local VMT = {}
+VMT.__index = VMT
+Vector = function(x, y, z) return setmetatable({x = x or 0, y = y or 0, z = z or 0}, VMT) end
+VMT.__sub = function(a, b) return Vector(a.x - b.x, a.y - b.y, a.z - b.z) end
+VMT.__add = function(a, b) return Vector(a.x + b.x, a.y + b.y, a.z + b.z) end
+function VMT:Length2D() return math.sqrt(self.x * self.x + self.y * self.y) end
+function VMT:Length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
 for _, n in ipairs({"NPC", "Entity", "NPCs", "Ability", "Players", "Heroes", "Render", "Color", "Vec2", "Input", "GridNav",
 	"Panorama", "Player", "Entities", "Hero", "FogOfWar", "PhysicalItems", "Runes", "GC", "Item", "Abilities", "GlobalVars",
 	"Modifier", "HTTP", "NetChannel", "CallbacksManager"}) do

@@ -99,7 +99,17 @@ def report(runs):
 
     # --- deaths
     deaths = [e for r in runs for e in r["events"] if e["t"] == "death"]
-    out += ["## Deaths: %d" % len(deaths), ""]
+    # the player steering (the bot yields to their clicks as "dodge_manual") for 2 s or more of the
+    # last 10: that death is the player's play as much as the bot's, so it is counted apart
+    def assisted(d):
+        return sum(1 for s in d.get("box") or [] if s.get("task") == "dodge_manual") >= 4
+    helped = [d for d in deaths if assisted(d)]
+    out += ["## Deaths: %d (bot alone %d, with the player steering %d)" % (len(deaths), len(deaths) - len(helped), len(helped)), ""]
+    deaths = [d for d in deaths if not assisted(d)]
+    if helped:
+        out.append("Only the bot's own deaths below; with the player steering: " +
+                   ", ".join("%s %d" % kv for kv in top(Counter(str(d.get("enc") or "?") for d in helped))))
+        out.append("")
     if deaths:
         by_enc = Counter(str(d.get("enc") or "?") for d in deaths)
         by_task = Counter(str(d.get("task") or "?") for d in deaths)
@@ -140,7 +150,7 @@ def report(runs):
     ends = [e for r in runs for e in r["events"] if e["t"] == "stage_end"]
     if ends:
         by = defaultdict(lambda: {"n": 0, "s": [], "deaths": 0, "think": 0, "tasks": Counter(), "hurt": Counter(),
-                                  "slow": Counter(), "lives": []})
+                                  "slow": Counter(), "lives": [], "slow_task": Counter()})
         for e in ends:
             d = by[str(e.get("enc") or "?")]
             d["n"] += 1
@@ -157,6 +167,8 @@ def report(runs):
                 k = max(parts, key=parts.get)
                 d["slow"]["%s %.0fms" % (k, parts[k])] += 1
                 d["think"] = max(d["think"], (e.get("tick_ms") or {}).get("total", 0))
+            for x in e.get("slow") or []:
+                d["slow_task"][x.get("task", "?")] = max(d["slow_task"][x.get("task", "?")], x.get("ms", 0))
             lv = e.get("lives") or {}
             if lv.get("hearts"):
                 d["lives"].append("%d/%d" % (lv["hearts"] - lv.get("spent", 0), lv["hearts"]))
@@ -166,9 +178,15 @@ def report(runs):
             share = ", ".join("%s %d%%" % (k, round(100 * v / total)) for k, v in d["tasks"].most_common(3))
             rows.append((enc, d["n"], "%.0f" % (sum(d["s"]) / len(d["s"])) if d["s"] else "-", d["deaths"], share,
                          ", ".join(k for k, _ in d["hurt"].most_common(2)), "%.0f" % d["think"],
-                         ", ".join(k for k, _ in d["slow"].most_common(1)), " ".join(d["lives"][-3:])))
+                         ", ".join(k for k, _ in d["slow"].most_common(1)),
+                         ", ".join("%s %.0f" % kv for kv in d["slow_task"].most_common(2)), " ".join(d["lives"][-3:])))
         out += ["## Stages", "", table(rows, ["stage", "times", "avg s", "deaths", "time spent on", "hurt most by",
-                                             "slowest tick ms", "slowest part", "lives at end"]), ""]
+                                             "slowest tick ms", "slowest part", "slowest think by task", "lives at end"]), ""]
+        manual = sum(e.get("tasks", {}).get("dodge_manual", 0) for e in ends)
+        alltime = sum(sum((e.get("tasks") or {}).values()) for e in ends) or 1
+        zone = sum(e.get("tasks", {}).get("evade_zone", 0) for e in ends)
+        out.append("- player steering: %.0f s of %.0f (%d%%); stepping out of hazards: %.0f s" % (manual, alltime, round(100 * manual / alltime), zone))
+        out.append("")
 
     # --- stars from the round summary screen
     sums = [e for r in runs for e in r["events"] if e["t"] == "round_summary"]

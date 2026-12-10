@@ -1995,10 +1995,11 @@ __loaders["assets.dc_threat"] = function()
 --   1. where each enemy will be: three motion models per unit, and the bot keeps score of how
 --      far off each one was, per unit type, so aiming uses whichever is really closest;
 --   2. how dangerous a spot is: a pressure field from every enemy's reach and threat, at a
---      moment in the future, plus telegraphed hazard zones (shared.danger_at when nobody else
---      provides it);
+--      moment in the future, plus hazard zones from enemy thinkers and spell wind-ups
+--      (shared.danger_at when nobody else provides it) and the way out of them;
 --   3. where enemies bunch up: packs ("stacks") and whether a pack is still tightening, so big
---      AoE spells wait for the pack instead of firing into the first three creeps.
+--      AoE spells wait for the pack instead of firing into the first three creeps;
+--   4. how fast the hero is losing health, so the fight judges health by where it is heading.
 local T = {}
 
 local shared = __require("assets.dc_shared")
@@ -2013,6 +2014,15 @@ T.CFG = {
 	hazard_margin = 40,     -- hazard circles count this much bigger than they are
 	cast_hazard_min_r = 150, -- smaller no-target casts are not worth walking around
 	hazard_scan = 1800,     -- only enemies this close to us are checked for wind-ups
+	thinker_min_r = 100,    -- a thinker's spell radius outside these is not taken as its zone
+	thinker_max_r = 700,
+	strip_min_half = 110,   -- half-width of an aimed spell's strip when its width can't be read
+	strip_max_half = 400,
+	strip_min_len = 300,    -- length of the strip when the cast range can't be read
+	strip_max_len = 1400,
+	escape_reach = 720,     -- how far to look for ground out of the hazards
+	burn_window = 2,        -- seconds of damage taken that set the burn rate
+	burn_ahead = 1.5,       -- health is judged this many seconds ahead at that rate
 }
 
 local function now() return GameRules.GetGameTime() end
@@ -2260,26 +2270,116 @@ end
 --#endregion
 
 --#region Hazards
--- Telegraphed zones to stay out of: enemies winding up a no-target AoE around themselves, plus
--- hazard thinkers registered by name. Unknown enemy thinkers are reported once (T.on_unknown)
--- so their names can be added to THINKERS instead of guessing which ones hurt.
-local THINKERS = {} -- modifier name -> radius
+-- Ground to stay off, rebuilt once per callback from what the enemies are doing:
+--   * enemy thinkers (telegraphs and pools): the radius of the spell that made them, else the one
+--     in THINKERS. Every enemy thinker is reported once (T.on_unknown) with what could be read, so
+--     the estimated radii can be replaced with real ones;
+--   * an enemy winding up a spell: a no-target AoE is a circle around it, an aimed spell a strip
+--     from it along its facing, as long as the cast range and as wide as the spell.
+-- A hazard is a circle {x, y, r} or a strip {x, y, x2, y2, r} (r: half its width).
+
+-- modifier name -> radius, for when the spell's own radius can't be read (it reads 0 for several
+-- of them). "estimate": not measured yet.
+local THINKERS = {
+	modifier_giant_clown_melee_smash_thinker = 225, -- the giga clowns' jump smash makes it too, at 375
+	modifier_pie_target_thinker = 275,
+	modifier_monkey_king_spring_thinker = 415,
+	modifier_dark_carnival_monkey_king_spring_telegraph = 415,
+	modifier_dark_carnival_cosmic_jelly_acid_pool = 330,
+	modifier_dark_carnival_undying_clown_decay_thinker = 345,
+	modifier_ringmaster_whoopee_cushion_thinker = 250, -- estimate
+	modifier_dark_carnival_cogliacci_whoopee_cloud = 250, -- estimate
+	modifier_dark_carnival_cogliacci_wheel_of_wonder_thinker = 300, -- estimate
+	modifier_dark_carnival_elite_meteoric_thinker = 275, -- estimate
+	modifier_dark_carnival_elite_shock_bolt_thinker = 200, -- estimate
+}
+-- enemy thinkers that aren't ground to keep off: map-wide effects and markers
+local NOT_HAZARD = {
+	modifier_dark_carnival_cosmic_roshan_roar_thinker = true, -- radius 5000: the whole map
+	modifier_jack_in_the_box_dummy_thinker = true,
+	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
+}
 local hazards, hazards_gen = {}, -1
 local reported = {}
+local radius_cache = {} -- ability name -> radius read from it
 
 -- set by self-play to its debug log
 T.on_unknown = nil
 
-local function special_radius(ability)
+local function special(ability, keys)
 	local level = math.max(1, Ability.GetLevel(ability))
-	for _, key in ipairs({"radius", "aoe_radius", "area_of_effect", "impact_radius", "damage_radius", "slam_radius"}) do
+	for _, key in ipairs(keys) do
 		local v = Ability.GetLevelSpecialValueFor(ability, key, level)
 		if v and v > 0 then return v end
 	end
 	return 0
 end
 
-local NO_TARGET = 4
+local RADIUS_KEYS = {"radius", "aoe_radius", "area_of_effect", "impact_radius", "damage_radius", "slam_radius",
+	"smash_radius", "jump_radius", "explosion_radius", "splash_radius"}
+local WIDTH_KEYS = {"width", "line_width", "end_width", "wave_width", "start_width", "start_radius", "end_radius"}
+local LENGTH_KEYS = {"distance", "length", "range", "travel_distance", "max_distance"}
+
+local function special_radius(ability)
+	return special(ability, RADIUS_KEYS)
+end
+
+local NO_TARGET, UNIT_TARGET, POINT = 4, 8, 16
+local function has(flags, bit) return flags % (bit * 2) >= bit end
+
+-- a thinker's radius: its spell's (cached by name), else the THINKERS entry; nil when unknown
+local function thinker_radius(m, mn)
+	local r = 0
+	pcall(function()
+		local ab = Modifier.GetAbility(m)
+		if not ab then return end
+		local name = Ability.GetName(ab) or ""
+		r = radius_cache[name]
+		if not r then
+			r = special_radius(ab)
+			radius_cache[name] = r
+		end
+	end)
+	if r >= T.CFG.thinker_min_r and r <= T.CFG.thinker_max_r then return r end
+	return THINKERS[mn]
+end
+
+local function report(m, mn)
+	reported[mn] = true
+	-- everything that helps register it: its spell's radius, how long it lasts, who made it
+	local info = {}
+	pcall(function()
+		local ab = Modifier.GetAbility(m)
+		if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
+	end)
+	pcall(function() info.duration = Modifier.GetDuration(m) end)
+	pcall(function()
+		local c = Modifier.GetCaster(m)
+		info.caster = c and NPC.GetUnitName(c) or nil
+	end)
+	info.known_r = THINKERS[mn]
+	if T.on_unknown then T.on_unknown(mn, info) end
+end
+
+-- the zone a spell being wound up will hit, or nil (single-target spells can't be stepped out of)
+local function windup_hazard(npc, p, ab)
+	local flags = Ability.GetBehavior(ab, false) or 0
+	local r = special_radius(ab)
+	if not has(flags, UNIT_TARGET) and not has(flags, POINT) then
+		if has(flags, NO_TARGET) and r >= T.CFG.cast_hazard_min_r then return {x = p.x, y = p.y, r = r} end
+		return nil
+	end
+	local w = special(ab, WIDTH_KEYS)
+	if r <= 0 and w <= 0 and not has(flags, POINT) then return nil end
+	local ok_f, fwd = pcall(function() return Entity.GetRotation(npc):GetForward() end)
+	if not ok_f or not fwd then return nil end
+	local range = Ability.GetCastRange(ab) or 0
+	if range <= 0 then range = special(ab, LENGTH_KEYS) end
+	local C = T.CFG
+	local half = math.min(C.strip_max_half, math.max(w / 2, r, C.strip_min_half))
+	local len = math.max(C.strip_min_len, math.min(C.strip_max_len, range + r))
+	return {x = p.x, y = p.y, x2 = p.x + fwd.x * len, y2 = p.y + fwd.y * len, r = half}
+end
 
 local function rebuild_hazards()
 	hazards_gen, hazards = __world.gen, {}
@@ -2295,36 +2395,18 @@ local function rebuild_hazards()
 			elseif NPC.GetUnitName(npc) == "npc_dota_thinker" then
 				for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
 					local mn = Modifier.GetName(m) or ""
-					local r = THINKERS[mn]
-					if r then
-						hazards[#hazards + 1] = {x = p.x, y = p.y, r = r}
-					elseif not reported[mn] and mn ~= "" then
-						reported[mn] = true
-						-- everything that helps register it later: its spell's radius, how long it lasts, who made it
-						local info = {}
-						pcall(function()
-							local ab = Modifier.GetAbility(m)
-							if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
-						end)
-						pcall(function() info.duration = Modifier.GetDuration(m) end)
-						pcall(function()
-							local c = Modifier.GetCaster(m)
-							info.caster = c and NPC.GetUnitName(c) or nil
-						end)
-						info.x, info.y = math.floor(p.x), math.floor(p.y)
-						if T.on_unknown then T.on_unknown(mn, info) end
+					if mn ~= "" and not NOT_HAZARD[mn] then
+						local r = thinker_radius(m, mn)
+						if r then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+						if not reported[mn] then report(m, mn) end
 					end
 				end
 			else
-				-- winding up a no-target spell: its radius around the caster is about to get hit
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)
 					if ab and Ability.IsInAbilityPhase(ab) then
-						local flags = Ability.GetBehavior(ab, false) or 0
-						if flags % (NO_TARGET * 2) >= NO_TARGET then
-							local r = special_radius(ab)
-							if r >= T.CFG.cast_hazard_min_r then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
-						end
+						local h = windup_hazard(npc, p, ab)
+						if h then hazards[#hazards + 1] = h end
 						break
 					end
 				end
@@ -2333,16 +2415,45 @@ local function rebuild_hazards()
 	end
 end
 
+local function hazard_dist(x, y, h)
+	if not h.x2 then return dist(x, y, h.x, h.y) end
+	local dx, dy = h.x2 - h.x, h.y2 - h.y
+	local l2 = dx * dx + dy * dy
+	local s = l2 > 0 and math.max(0, math.min(1, ((x - h.x) * dx + (y - h.y) * dy) / l2)) or 0
+	return dist(x, y, h.x + dx * s, h.y + dy * s)
+end
+
 -- 1 inside a known hazard zone, 0 outside (the scale shared.danger_at callers expect)
 function T.hazard_at(x, y)
 	if hazards_gen ~= __world.gen then rebuild_hazards() end
 	for _, h in ipairs(hazards) do
-		if dist(x, y, h.x, h.y) <= h.r + T.CFG.hazard_margin then return 1 end
+		if hazard_dist(x, y, h) <= h.r + T.CFG.hazard_margin then return 1 end
 	end
 	return 0
 end
 
--- register a thinker modifier as a hazard of radius r (from the names T.on_unknown reported)
+-- The nearest ground out of every hazard from (x, y): rings of 12 directions, 90 units apart, out
+-- to escape_reach; on the first ring that has one, the spot with the least enemy pressure from
+-- `list`. `ok(px, py)` vetoes spots (walls). nil when (x, y) is safe or nothing near is.
+---@return number|nil x, number y
+function T.escape(list, x, y, ok)
+	if T.hazard_at(x, y) <= 0 then return nil end
+	for step = 90, T.CFG.escape_reach, 90 do
+		local bx, by, bp
+		for i = 0, 11 do
+			local a = i / 12 * math.pi * 2
+			local px, py = x + math.cos(a) * step, y + math.sin(a) * step
+			if T.hazard_at(px, py) <= 0 and (not ok or ok(px, py)) then
+				local p = T.pressure(list or {}, px, py, 0.3)
+				if not bp or p < bp then bx, by, bp = px, py, p end
+			end
+		end
+		if bx then return bx, by end
+	end
+	return nil
+end
+
+-- register a thinker modifier as a hazard of radius r
 function T.add_thinker(modifier_name, r)
 	THINKERS[modifier_name] = r
 end
@@ -2354,6 +2465,40 @@ function T.install()
 		shared.danger_at = T.hazard_at
 		shared.danger_from_threat = true
 	end
+end
+--#endregion
+
+--#region Damage taken
+-- What the local hero took lately, so health is judged by where it is heading, not only where
+-- it is: at difficulty 5 a pack takes 60% in two seconds, faster than a 40% retreat line reacts.
+local took = {} -- {t, amount}, oldest first
+
+function T.took(amount)
+	if type(amount) ~= "number" or amount <= 0 then return end
+	took[#took + 1] = {t = now(), amount = amount}
+	if #took > 200 then table.remove(took, 1) end
+end
+
+-- damage per second over the last `window` seconds
+function T.burn(window)
+	window = window or T.CFG.burn_window
+	local t, sum = now(), 0
+	for i = #took, 1, -1 do
+		local e = took[i]
+		if e.t > t + 0.5 then
+			took = {} -- the clock went back: a new match
+			return 0
+		end
+		if t - e.t > window then break end
+		sum = sum + e.amount
+	end
+	return sum / window
+end
+
+-- health in `ahead` seconds if the damage keeps coming as it has (never below 0)
+function T.health_ahead(hero, ahead)
+	local hp = Entity.GetHealth(hero) or 0
+	return math.max(0, hp - T.burn() * (ahead or T.CFG.burn_ahead))
 end
 --#endregion
 
@@ -6244,7 +6389,7 @@ local TEXT = {
 			off = "paused", idle = "waiting", barrier = "waiting at barrier", fight = "fighting", approach = "closing in", hunt = "roaming", talk = "NPC: %s",
 			shop = "shopping", plate = "ready", plate_go = "to plate", backstage = "to backstage", explore = "advancing",
 			leaving = "leaving in %ds",
-			chest = "opening chest", dead = "dead", pickup = "looting", paused = "paused (combo)", optional = "task: %s", sideshow = "minigame: %s", retreat = "retreating", gather = "stacking: %s", hold = "holding", reposition = "positioning", spotlight = "to spotlight", spotlight_in = "in spotlight", dodge = "dodging", dodge_ext = "dodging", dodge_manual = "manual", to_exit = "to exit", pull = "pulling", cornered = "fighting out", kite = "kiting", breakout = "breaking out", evade = "evading",
+			chest = "opening chest", dead = "dead", pickup = "looting", paused = "paused (combo)", optional = "task: %s", sideshow = "minigame: %s", retreat = "retreating", gather = "stacking: %s", hold = "holding", reposition = "positioning", spotlight = "to spotlight", spotlight_in = "in spotlight", dodge = "dodging", dodge_ext = "dodging", dodge_manual = "manual", to_exit = "to exit", pull = "pulling", cornered = "fighting out", kite = "kiting", breakout = "breaking out", evade = "evading", evade_zone = "out of a hazard",
 		},
 	},
 	ru = {
@@ -6302,7 +6447,7 @@ local TEXT = {
 			off = "пауза", idle = "ждёт", barrier = "ждёт у барьера", fight = "бой", approach = "сближается", hunt = "ищет мобов", talk = "NPC: %s",
 			shop = "в лавке", plate = "готов", plate_go = "к плите", backstage = "за кулисы", explore = "проходит вперёд",
 			leaving = "выход через %dс",
-			chest = "сундук", dead = "мёртв", pickup = "лутает", paused = "пауза (комбо)", optional = "задание: %s", sideshow = "мини-игра: %s", retreat = "отходит", gather = "стак: %s", hold = "держит точку", reposition = "позиция", spotlight = "в прожектор", spotlight_in = "в прожекторе", dodge = "уклонение", dodge_ext = "уклонение", dodge_manual = "вручную", to_exit = "к выходу", pull = "кайт пачки", cornered = "отбивается", kite = "кайтит", breakout = "выходит из толпы", evade = "отбегает",
+			chest = "сундук", dead = "мёртв", pickup = "лутает", paused = "пауза (комбо)", optional = "задание: %s", sideshow = "мини-игра: %s", retreat = "отходит", gather = "стак: %s", hold = "держит точку", reposition = "позиция", spotlight = "в прожектор", spotlight_in = "в прожекторе", dodge = "уклонение", dodge_ext = "уклонение", dodge_manual = "вручную", to_exit = "к выходу", pull = "кайт пачки", cornered = "отбивается", kite = "кайтит", breakout = "выходит из толпы", evade = "отбегает", evade_zone = "выходит из зоны",
 		},
 	},
 }
@@ -6465,6 +6610,9 @@ local TUNE = {
 		cooldown = 8,       -- before the next gather
 		cast_hold_max = 3.0, -- how long a ready ult may wait for the pack (fight.STACK.hold_max)
 	},
+	-- health judged by where the damage coming in takes it (threat.health_ahead); at low_hp with
+	-- enemies around the hero breaks off and keeps away until recover_hp or recover_max seconds
+	danger = {low_hp = 0.30, recover_hp = 0.50, recover_max = 8},
 	-- enemy positions are judged this far ahead when picking where to stand while kiting
 	kite_ahead = 0.35,
 	-- running for an open exit
@@ -6487,6 +6635,7 @@ local PROFILES = {
 		stack = {min_units = 6, hp_min = 0.65, hp_abort = 0.50, cast_hold_max = 2.0},
 		boss_coins = {hp_min = 0.40},
 		post_round_loot = {hp_min = 0.50},
+		danger = {low_hp = 0.38, recover_hp = 0.60},
 	},
 	[1] = {}, -- Balanced
 	[2] = { -- Farm
@@ -6494,6 +6643,7 @@ local PROFILES = {
 		stack = {min_units = 4, hp_min = 0.40, hp_abort = 0.30, cast_hold_max = 3.5},
 		boss_coins = {window = 14, radius = 2800, hp_min = 0.20},
 		post_round_loot = {window = 8, radius = 2000},
+		danger = {low_hp = 0.26, recover_hp = 0.45},
 	},
 }
 local TUNE_BASE = {}
@@ -6543,7 +6693,7 @@ local TASK_LOG_N = 16
 local FLAP_WINDOW, FLAP_COUNT = 3.0, 6
 -- labels of the same fight: switching between them is not flapping
 local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true, boss = true, arena = true, hunt = true,
-	pull = true, cornered = true, breakout = true, gather = true}
+	pull = true, cornered = true, breakout = true, gather = true, evade_zone = true}
 
 local function task_age()
 	return math.max(0, now() - (run.task_since or now()))
@@ -7757,11 +7907,22 @@ function gate.stage_turn()
 		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
 		local prof = {}
 		for k, v in pairs(st.prof) do prof[k] = math.floor(v * 10 + 0.5) / 10 end
+		-- the three tasks with the slowest think, and how slow
+		local slow = {}
+		for k, v in pairs(st.slow) do slow[#slow + 1] = {task = k, ms = math.floor(v * 10 + 0.5) / 10} end
+		table.sort(slow, function(a, b) return a.ms > b.ms end)
+		for i = #slow, 4, -1 do slow[i] = nil end
 		RUNLOG.event("stage_end", {enc = st.enc ~= "" and st.enc or run.encounter, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
 			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
-			hurt = RUNLOG.take_hurt(8), tick_ms = prof, lives = gate.read_lives()})
+			hurt = RUNLOG.take_hurt(8), tick_ms = prof, slow = slow, lives = gate.read_lives()})
 	end
-	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0, prof = {}}
+	-- enc is filled in as the stage goes (the new stage's name comes in after this turn)
+	run.stage_stats = {enc = "", at = t, deaths = 0, tasks = {}, think = 0, prof = {}, slow = {}}
+end
+
+-- the stage's name, as the stage goes: the last one seen before it ends is the one it gets
+function gate.seen_encounter()
+	if run.stage_stats and run.encounter and run.encounter ~= "" then run.stage_stats.enc = run.encounter end
 end
 
 -- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
@@ -7886,38 +8047,47 @@ function gate.dump(root, max)
 	return out
 end
 
--- The lives row under the hero portraits: hearts in it, and how many look spent (a class that says
--- empty/lost/used). A first reading: the run log shows whether these classes are the right ones.
+-- The lives row under the hero portraits (the shop has a LivesHearts row of its own, found first
+-- by id, which is what beta 9 read): its hearts, how many are spent, and the classes seen on
+-- them so the log shows what a spent heart looks like here. The shop marks one "Missing".
 function gate.read_lives()
-	local row = hud_panel("LivesHearts")
-	if not row then return nil end
-	local hearts, spent = 0, 0
+	local portraits = hud_panel("PlayerPortraits")
+	local ok_r, row = pcall(function() return portraits and portraits:FindChildTraverse("LivesHearts") end)
+	if not (ok_r and row) then return nil end
+	local hearts, spent, kinds = 0, 0, {}
 	for _, n in ipairs(gate.dump(row, 40)) do
-		local cls = (n.cls or ""):lower()
-		if n.d > 0 and (cls:find("lifeheart", 1, true) or cls:find("livesicon", 1, true)) then
+		local cls = n.cls or ""
+		local lc = cls:lower()
+		if n.d == 1 and (lc:find("lifeheart", 1, true) or lc:find("livesicon", 1, true)) then
 			hearts = hearts + 1
-			if cls:find("empty", 1, true) or cls:find("lost", 1, true) or cls:find("used", 1, true)
-				or cls:find("inactive", 1, true) or cls:find("dead", 1, true) then
+			kinds[cls] = (kinds[cls] or 0) + 1
+			if lc:find("missing", 1, true) or lc:find("empty", 1, true) or lc:find("lost", 1, true)
+				or lc:find("used", 1, true) or lc:find("dead", 1, true) then
 				spent = spent + 1
 			end
 		end
 	end
-	return {hearts = hearts, spent = spent}
+	return {hearts = hearts, spent = spent, kinds = kinds}
 end
 
--- The round summary screen: once per showing, every row's texts and its stars (SummaryStar,
--- "Achieved" when earned), so the log tells what the stars are given for.
+-- The round summary: once each time it shows, every row's texts and its stars (SummaryStar,
+-- "Achieved" when earned), so the log tells what the stars are given for. The panel reports
+-- itself visible all match long; what tells it is up is the RoundComplete class on the HUD root.
+-- Read 2.5 s in, once the rows have animated in.
 function gate.read_summary()
-	local panel = hud_panel("RoundSummary")
-	local ok_v, vis = pcall(function() return panel and panel:IsVisible() end)
-	if not (ok_v and vis) then
-		run.summary_seen = false
+	local game_hud = hud_panel("DarkCarnivalGameHUD")
+	local ok_c, up = pcall(function() return game_hud and game_hud:HasClass("RoundComplete") end)
+	if not (ok_c and up) then
+		run.summary_seen, run.summary_due = false, nil
 		return
 	end
 	if run.summary_seen then return end
-	run.summary_seen = true
+	run.summary_due = run.summary_due or now() + 2.5
+	if now() < run.summary_due and run.summary_due - now() < 10 then return end
+	local panel = hud_panel("RoundSummary")
+	if not panel then return end
 	local rows, cur = {}, nil
-	for _, n in ipairs(gate.dump(panel, 200)) do
+	for _, n in ipairs(gate.dump(panel, 300)) do
 		if n.id and (n.id:match("^MainRow%d") or n.id:match("^BonusRow%d") or n.id:match("TotalRow")) then
 			cur = {row = n.id, texts = {}, stars = 0, earned = 0}
 			rows[#rows + 1] = cur
@@ -7931,7 +8101,9 @@ function gate.read_summary()
 			end
 		end
 	end
-	RUNLOG.event("round_summary", {enc = run.encounter, round = shared.round_num, rows = rows})
+	if #rows == 0 then return end
+	run.summary_seen = true
+	RUNLOG.event("round_summary", {enc = run.encounter, round = shared.round_num, rows = rows, lives = gate.read_lives()})
 end
 
 -- objective type -> done, straight from the stage list classes
@@ -8379,10 +8551,13 @@ end
 -- Debug ledger of what hurts us, by attacker and spell; printed with the beat and reset there.
 -- Damage taken, by attacker and spell: into the run log (deaths, stage summary) and the debug ledger.
 function selfplay.OnEntityHurt(data)
-	local logging, debug = RUNLOG.active(), ui.debug:Get()
-	if not (logging or debug) or not data or not data.target or not data.damage then return end
+	if not data or not data.target or not data.damage then return end
 	local hero = Heroes.GetLocal()
 	if not hero or Entity.GetIndex(data.target) ~= Entity.GetIndex(hero) then return end
+	-- the burn rate the fight judges health by
+	threat.took(data.damage)
+	local logging, debug = RUNLOG.active(), ui.debug:Get()
+	if not (logging or debug) then return end
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src
@@ -12652,6 +12827,35 @@ local function stack_step(hero, units, hp, exit_rush)
 	return true
 end
 
+-- Our own step out of a hazard. Getting out used to be left to Umbrella's Dodger, which only
+-- knows Dota's spells, so the hero stood in carnival telegraphs (pies, clown smashes, Cogliacci's
+-- wheel) until they landed. Not in minigames that move the hero themselves, and inside Cogliacci's
+-- spotlight only to ground that is still in it.
+function spot.escape(hero)
+	if not ui.fight:Get() or NPC.IsStunned(hero) then return false end
+	local enc = run.encounter or ""
+	if run.task == "sideshow" or enc == "bonus_tight_rope" or enc == "bonus_rolling_globe" then return false end
+	local pos = Entity.GetAbsOrigin(hero)
+	local x, y = threat.escape(fight.enemies(hero, pos, 1200), pos.x, pos.y, function(px, py)
+		return walkable(px, py, pos.z, pos.x, pos.y) and (not spot.active or spot.point_inside(px, py, 40))
+	end)
+	if not x then return false end
+	set_task("evade_zone")
+	run.swing, run.spot, run.mv = nil, nil, nil
+	local dest = Vector(x, y, pos.z)
+	local last = run.last_move
+	if not (last and last.pos and not last.attack and (last.pos - dest):Length2D() < 60 and NPC.IsRunning(hero)) then
+		order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest, nil, true)
+		run.last_move = {pos = dest, attack = false, until_t = now() + 0.5}
+	end
+	return true
+end
+
+-- taking damage fast enough that loot isn't worth stopping for
+function spot.under_fire(hero)
+	return threat.health_ahead(hero) < Entity.GetHealth(hero) - Entity.GetMaxHealth(hero) * 0.2
+end
+
 local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush)
 	local t = now()
 	local pos = Entity.GetAbsOrigin(hero)
@@ -12681,7 +12885,9 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 			return true
 		end
 	end
-	local hp = hp_frac(hero)
+	-- health where the damage coming in is taking it: a pack shredding us at 60% is fought like
+	-- the 20% it is about to be (deaths at difficulty 5 went from 90% to 0 in two seconds)
+	local hp = threat.health_ahead(hero) / math.max(1, Entity.GetMaxHealth(hero))
 	local ranged = NPC.IsRanged(hero)
 	local careful = DC_COMBAT.careful() == true
 	run.standoff = ranged
@@ -12840,7 +13046,16 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 		and hp < (careful and 0.78 or 0.68) and melee_near > limit * (careful and 2.0 or 2.4) * bold
 	local overwhelm = melee_near > limit * ((boss_fight_mode and (careful and 5.2 or 6.8)) or (careful and 3.6 or 4.6)) * bold
 		and (hp < (careful and 0.78 or 0.72) or adjacent >= limit * 0.85)
-	local evade = (runs and (overwhelm or late_crowd)) or run.survive_boss
+	-- low: break off and keep away from everything until healed a bit (or recover_max runs out),
+	-- instead of trading hits at 20-30% until the next blow lands
+	local D = TUNE.danger
+	if hp < D.low_hp and (melee_near > 0 or adjacent > 0) then
+		run.recover_since = run.recover_since or t
+	elseif run.recover_since and (hp_frac(hero) >= D.recover_hp or t - run.recover_since > D.recover_max
+		or t < run.recover_since) then
+		run.recover_since = nil
+	end
+	local evade = (runs and (overwhelm or late_crowd or run.recover_since ~= nil)) or run.survive_boss
 	if evade then buffer = math.max(buffer or 0, 180 + 150 * (1 - hp)) end
 	-- Pinched: several bodies already on top of us at mid/low HP — widen the berth and commit to
 	-- breaking out instead of continuing to stand in the pack getting trampled.
@@ -19720,7 +19935,7 @@ local function stage_step(hero)
 	if not hold and ui.optional:Get() and wants("Survive") and optional_step(hero) then return true end
 	if sustain(hero) then return true end
 	if ui.fight:Get() then
-		if not spot.active then
+		if not spot.active and not spot.under_fire(hero) then
 			local drop, dinfo = nearest_pickup(hero, 950, {safe_only = true, include_physical = true})
 			if drop and plates.approach_pickup(hero, drop, dinfo, 3.6) then
 				return true
@@ -20108,6 +20323,7 @@ local function think(hero)
 	else
 		-- NOTE: no "safe circle" mini-dodger override here anymore — it fought Umbrella's real dodger
 		-- on Cogliacci sawblade waves (mod confirms sawblades work fine with Dodger only).
+		if spot.escape(hero) then return end
 		stage_step(hero)
 	end
 end
@@ -20388,11 +20604,16 @@ local function selfplay_on_update_body()
 	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
 	-- the slowest of each part of the tick this stage, to find where a hitch comes from
 	if run.stage_stats then
-		local pr, p6 = run.stage_stats.prof, os.clock()
+		local st = run.stage_stats
+		local pr, p6 = st.prof, os.clock()
 		for k, v in pairs({hud = p1 - p0, survey = p2 - p1, scan = p3 - p2, between = c0 - p3, think = p5 - c0,
 			after = p6 - p5, total = p6 - p0}) do
 			if v * 1000 > (pr[k] or 0) then pr[k] = v * 1000 end
 		end
+		-- which task a slow think was doing
+		local tk = tostring(run.task)
+		if (p5 - c0) * 1000 > (st.slow[tk] or 0) then st.slow[tk] = (p5 - c0) * 1000 end
+		gate.seen_encounter()
 	end
 end
 

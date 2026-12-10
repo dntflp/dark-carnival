@@ -1118,7 +1118,7 @@ local function stage_step(hero)
 	if not hold and ui.optional:Get() and wants("Survive") and optional_step(hero) then return true end
 	if sustain(hero) then return true end
 	if ui.fight:Get() then
-		if not spot.active then
+		if not spot.active and not spot.under_fire(hero) then
 			local drop, dinfo = nearest_pickup(hero, 950, {safe_only = true, include_physical = true})
 			if drop and plates.approach_pickup(hero, drop, dinfo, 3.6) then
 				return true
@@ -1506,6 +1506,7 @@ local function think(hero)
 	else
 		-- NOTE: no "safe circle" mini-dodger override here anymore — it fought Umbrella's real dodger
 		-- on Cogliacci sawblade waves (mod confirms sawblades work fine with Dodger only).
+		if spot.escape(hero) then return end
 		stage_step(hero)
 	end
 end
@@ -1786,11 +1787,16 @@ local function selfplay_on_update_body()
 	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
 	-- the slowest of each part of the tick this stage, to find where a hitch comes from
 	if run.stage_stats then
-		local pr, p6 = run.stage_stats.prof, os.clock()
+		local st = run.stage_stats
+		local pr, p6 = st.prof, os.clock()
 		for k, v in pairs({hud = p1 - p0, survey = p2 - p1, scan = p3 - p2, between = c0 - p3, think = p5 - c0,
 			after = p6 - p5, total = p6 - p0}) do
 			if v * 1000 > (pr[k] or 0) then pr[k] = v * 1000 end
 		end
+		-- which task a slow think was doing
+		local tk = tostring(run.task)
+		if (p5 - c0) * 1000 > (st.slow[tk] or 0) then st.slow[tk] = (p5 - c0) * 1000 end
+		gate.seen_encounter()
 	end
 end
 

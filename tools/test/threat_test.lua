@@ -117,7 +117,79 @@ slam.phase = true
 __world.gen = __world.gen + 1
 check("far casters ignored", threat.hazard_at(5000, 0) == 0)
 slam.phase = false
+-- an aimed spell: a strip along the caster's facing, as long as its cast range
+caster.x = 300
+local wave = {phase = true, beh = 16, specials = {width = 300}}
+NPC.GetAbilityByIndex = function(e, i) if e == caster and i == 0 then return wave end return nil end
+Ability.GetCastRange = function(a) return a.range or 800 end
+local facing = {x = -1, y = 0}
+Entity.GetRotation = function() return {GetForward = function() return Vector(facing.x, facing.y, 0) end} end
+__world.gen = __world.gen + 1
+check("aimed spell: the strip in front of the caster", threat.hazard_at(-300, 0) == 1)
+check("aimed spell: its far end", threat.hazard_at(-450, 100) == 1)
+check("aimed spell: beside the strip is safe", threat.hazard_at(-300, 400) == 0)
+check("aimed spell: behind the caster is safe", threat.hazard_at(800, 0) == 0)
+wave.beh, wave.specials = 8, {}
+__world.gen = __world.gen + 1
+check("single-target spell: no zone", threat.hazard_at(-300, 0) == 0)
+wave.specials = {radius = 200}
+__world.gen = __world.gen + 1
+check("unit-target AoE: a strip as wide as its radius", threat.hazard_at(-600, 150) == 1)
+wave.phase = false
 NPC.GetAbilityByIndex = function() return nil end
+
+-- thinkers: the radius of the spell that made them, else the table's; map-wide ones skipped
+local reports = {}
+threat.on_unknown = function(mn, info) reports[mn] = info end
+local function thinker(x, y, mods)
+	local th = unit({name = "npc_dota_thinker", x = x, y = y})
+	th.mods = mods
+	return th
+end
+NPC.GetModifiers = function(e) return e.mods or {} end
+Modifier.GetName = function(m) return m.name end
+Modifier.GetAbility = function(m) return m.ab end
+Modifier.GetDuration = function() return 1 end
+Modifier.GetCaster = function() return nil end
+Ability.GetName = function(a) return a.name end
+local smash_giga = {name = "giga_clown_jump_smash", specials = {radius = 375}}
+local t1 = thinker(1000, 0, {{name = "modifier_giant_clown_melee_smash_thinker", ab = smash_giga}})
+local t2 = thinker(0, 1000, {{name = "modifier_ringmaster_whoopee_cushion_thinker", ab = {name = "dark_carnival_whoopie_blast", specials = {}}}})
+local t3 = thinker(-1000, 0, {{name = "modifier_dark_carnival_cosmic_roshan_roar_thinker", ab = {name = "roar", specials = {radius = 5000}}}})
+local t4 = thinker(0, -1000, {{name = "modifier_new_unknown_thing", ab = {name = "mystery", specials = {}}}})
+__world.gen = __world.gen + 1
+check("thinker: the spell's own radius (giga smash 375)", threat.hazard_at(1350, 0) == 1 and threat.hazard_at(1500, 0) == 0)
+check("thinker: unreadable radius falls back to the table", threat.hazard_at(0, 1250) == 1 and threat.hazard_at(0, 1350) == 0)
+check("thinker: map-wide roar is not a zone", threat.hazard_at(-1000, 0) == 0)
+check("thinker: unknown with no radius is not a zone", threat.hazard_at(0, -1000) == 0)
+check("thinker: every one reported once, with what was read",
+	reports.modifier_new_unknown_thing ~= nil and reports.modifier_giant_clown_melee_smash_thinker.radius == 375
+	and reports.modifier_ringmaster_whoopee_cushion_thinker.known_r == 250)
+
+-- the way out: the nearest safe ring, avoiding pressure
+local ex, ey = threat.escape({}, 1000, 0)
+check("escape: a spot out of the zone", ex and threat.hazard_at(ex, ey) == 0, ex)
+check("escape: the nearest ring that has one", ex and math.sqrt((ex - 1000) ^ 2 + ey ^ 2) <= 450)
+check("escape: nothing when already safe", threat.escape({}, 3000, 3000) == nil)
+check("escape: honours veto", threat.escape({}, 1000, 0, function() return false end) == nil)
+for _, th in ipairs({t1, t2, t3, t4}) do th.x = 90000 end
+NPC.GetModifiers = function() return {} end
+__world.gen = __world.gen + 1
+
+-- damage taken: burn rate and the health it leads to
+GAME_TIME = 100
+threat.took(300); threat.took(-5); threat.took("x")
+GAME_TIME = 101
+threat.took(500)
+check("burn: damage per second over the window", near(threat.burn(), 400))
+HERO.hp = 1000
+check("health_ahead: health minus 1.5 s of burn", near(threat.health_ahead(HERO), 400))
+GAME_TIME = 104
+check("burn: old hits fall out of the window", threat.burn() == 0 and threat.health_ahead(HERO) == 1000)
+threat.took(2000)
+check("health_ahead: never below zero", threat.health_ahead(HERO) == 0)
+GAME_TIME = 50
+check("burn: a clock going back clears it", threat.burn() == 0)
 
 -- ---------- prediction scoring ----------
 threat.forget()

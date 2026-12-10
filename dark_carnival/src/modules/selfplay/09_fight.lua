@@ -1029,6 +1029,35 @@ local function stack_step(hero, units, hp, exit_rush)
 	return true
 end
 
+-- Our own step out of a hazard. Getting out used to be left to Umbrella's Dodger, which only
+-- knows Dota's spells, so the hero stood in carnival telegraphs (pies, clown smashes, Cogliacci's
+-- wheel) until they landed. Not in minigames that move the hero themselves, and inside Cogliacci's
+-- spotlight only to ground that is still in it.
+function spot.escape(hero)
+	if not ui.fight:Get() or NPC.IsStunned(hero) then return false end
+	local enc = run.encounter or ""
+	if run.task == "sideshow" or enc == "bonus_tight_rope" or enc == "bonus_rolling_globe" then return false end
+	local pos = Entity.GetAbsOrigin(hero)
+	local x, y = threat.escape(fight.enemies(hero, pos, 1200), pos.x, pos.y, function(px, py)
+		return walkable(px, py, pos.z, pos.x, pos.y) and (not spot.active or spot.point_inside(px, py, 40))
+	end)
+	if not x then return false end
+	set_task("evade_zone")
+	run.swing, run.spot, run.mv = nil, nil, nil
+	local dest = Vector(x, y, pos.z)
+	local last = run.last_move
+	if not (last and last.pos and not last.attack and (last.pos - dest):Length2D() < 60 and NPC.IsRunning(hero)) then
+		order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest, nil, true)
+		run.last_move = {pos = dest, attack = false, until_t = now() + 0.5}
+	end
+	return true
+end
+
+-- taking damage fast enough that loot isn't worth stopping for
+function spot.under_fire(hero)
+	return threat.health_ahead(hero) < Entity.GetHealth(hero) - Entity.GetMaxHealth(hero) * 0.2
+end
+
 local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush)
 	local t = now()
 	local pos = Entity.GetAbsOrigin(hero)
@@ -1058,7 +1087,9 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 			return true
 		end
 	end
-	local hp = hp_frac(hero)
+	-- health where the damage coming in is taking it: a pack shredding us at 60% is fought like
+	-- the 20% it is about to be (deaths at difficulty 5 went from 90% to 0 in two seconds)
+	local hp = threat.health_ahead(hero) / math.max(1, Entity.GetMaxHealth(hero))
 	local ranged = NPC.IsRanged(hero)
 	local careful = DC_COMBAT.careful() == true
 	run.standoff = ranged
@@ -1217,7 +1248,16 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 		and hp < (careful and 0.78 or 0.68) and melee_near > limit * (careful and 2.0 or 2.4) * bold
 	local overwhelm = melee_near > limit * ((boss_fight_mode and (careful and 5.2 or 6.8)) or (careful and 3.6 or 4.6)) * bold
 		and (hp < (careful and 0.78 or 0.72) or adjacent >= limit * 0.85)
-	local evade = (runs and (overwhelm or late_crowd)) or run.survive_boss
+	-- low: break off and keep away from everything until healed a bit (or recover_max runs out),
+	-- instead of trading hits at 20-30% until the next blow lands
+	local D = TUNE.danger
+	if hp < D.low_hp and (melee_near > 0 or adjacent > 0) then
+		run.recover_since = run.recover_since or t
+	elseif run.recover_since and (hp_frac(hero) >= D.recover_hp or t - run.recover_since > D.recover_max
+		or t < run.recover_since) then
+		run.recover_since = nil
+	end
+	local evade = (runs and (overwhelm or late_crowd or run.recover_since ~= nil)) or run.survive_boss
 	if evade then buffer = math.max(buffer or 0, 180 + 150 * (1 - hp)) end
 	-- Pinched: several bodies already on top of us at mid/low HP — widen the berth and commit to
 	-- breaking out instead of continuing to stand in the pack getting trampled.

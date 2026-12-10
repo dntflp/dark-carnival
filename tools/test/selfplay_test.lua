@@ -324,18 +324,45 @@ check("probe: no HUD, no game mode -> no error", pcall(gate.probe, "empty"))
 RUNLOG.finish({})
 
 -- ---------- lives row and round summary ----------
-local lives_row = panel("LivesHearts", {"PlayerLives"}, {panel("", {"LifeHeart"}), panel("", {"LifeHeart"}), panel("", {"LifeHeart", "LifeHeartEmpty"})})
+local function finder(p)
+	p.FindChildTraverse = function(self, id)
+		local function walk(q)
+			if q.GetID() == id then return q end
+			for i = 0, q.GetChildCount() - 1 do
+				local r = walk(q.GetChild(q, i))
+				if r then return r end
+			end
+		end
+		for i = 0, self.GetChildCount() - 1 do
+			local r = walk(self.GetChild(self, i))
+			if r then return r end
+		end
+	end
+	return p
+end
+local lives_row = panel("LivesHearts", {"PlayerLives"}, {panel("", {"LifeHeart"}, {panel("", {"LivesIcon"})}), panel("", {"LifeHeart"}), panel("", {"Missing", "LifeHeart"})})
+local portraits = finder(panel("PlayerPortraits", {}, {lives_row}))
+local shop_row = panel("LivesHearts", {"ShopLivesHeartsRow"}, {panel("", {"ShopLifeHeart"}), panel("", {"ShopLifeHeart"})})
 local star_row = panel("MainRow0", {"SummaryRow"}, {panel("RowLabel", {}, {}, "Убито врагов"),
 	panel("RowStars", {"SummaryRowStars"}, {panel("Star0", {"SummaryStar", "Achieved"}), panel("Star1", {"SummaryStar", "Achieved"}), panel("Star2", {"SummaryStar"})})})
 local summary = panel("RoundSummary", {}, {panel("MainRowsContainer", {}, {star_row})})
-local summary_visible = true
-summary.IsVisible = function() return summary_visible end
-hud_panel = function(id) if id == "LivesHearts" then return lives_row elseif id == "RoundSummary" then return summary end end
+local round_done = true
+local game_root = panel("DarkCarnivalGameHUD", {}, {})
+game_root.HasClass = function(_, c) return c == "RoundComplete" and round_done end
+hud_panel = function(id)
+	if id == "LivesHearts" then return shop_row elseif id == "PlayerPortraits" then return portraits
+	elseif id == "RoundSummary" then return summary elseif id == "DarkCarnivalGameHUD" then return game_root end
+end
 local lv = gate.read_lives()
-check("lives: hearts counted, the empty one spotted", lv and lv.hearts == 3 and lv.spent == 1, lv and (lv.hearts .. "/" .. lv.spent))
-check("dump: whole subtree with depth", #gate.dump(lives_row, 40) == 4 and gate.dump(lives_row, 40)[2].d == 1)
+check("lives: the portrait row, not the shop's; the Missing one spotted", lv and lv.hearts == 3 and lv.spent == 1, lv and (lv.hearts .. "/" .. lv.spent))
+check("lives: classes seen are kept", lv and lv.kinds and lv.kinds["Missing LifeHeart"] == 1)
+check("dump: whole subtree with depth", #gate.dump(lives_row, 40) == 5 and gate.dump(lives_row, 40)[2].d == 1)
 RUNLOG.begin({hero = "summary"})
-run.summary_seen = false
+run.summary_seen, run.summary_due = false, nil
+GAME_TIME = 8000
+gate.read_summary()
+check("round summary: waits for the rows to animate in", run.summary_seen == false)
+GAME_TIME = 8003
 gate.read_summary()
 gate.read_summary() -- still showing: logged once
 local sum_name
@@ -345,7 +372,7 @@ local sum_text = FS[RUNLOG.dir .. sum_name] or ""
 check("round summary: logged once per showing", select(2, sum_text:gsub('"t":"round_summary"', "")) == 1)
 check("round summary: stars per row with their label", sum_text:find('"earned":2', 1, true) and sum_text:find('"stars":3', 1, true)
 	and sum_text:find("Убито врагов", 1, true), sum_text:sub(1, 300))
-summary_visible = false
+round_done = false
 gate.read_summary()
 check("round summary: re-armed when it hides", run.summary_seen == false)
 hud_panel = function() return nil end
@@ -357,8 +384,10 @@ NPC.GetCurrentLevel = function() return 12 end
 RUNLOG.begin({hero = "stages"})
 GAME_TIME = 9000
 run.stage_stats = nil
-run.encounter = "combat_7_broodmother"
+run.encounter = "combat_6_previous"
 gate.stage_turn()
+run.encounter = "combat_7_broodmother" -- the new stage's name comes in after its turn
+gate.seen_encounter()
 run.task_committed, run.task_since = "fight", GAME_TIME
 GAME_TIME = 9030
 set_task("to_exit") task_commit()
@@ -398,6 +427,47 @@ selfplay.OnUpdateEx()
 check("leave: closed after the grace", not RUNLOG.active())
 check("leave: queued for upload", (CONFIG_STORE["dc_runlog/queue"] or ""):find(lname, 1, true) ~= nil)
 check("leave: match_end says why", (FS[RUNLOG.dir .. lname] or ""):find('"reason":"left"', 1, true) ~= nil)
+
+-- ---------- stepping out of a hazard ----------
+local esc = {}
+order = function(kind, _, pos, _, skip) esc[#esc + 1] = {kind = kind, pos = pos, skip = skip} end
+local real_escape, real_enemies = threat.escape, fight.enemies
+local zone_out
+threat.escape = function(_, x, y, ok) if zone_out and ok(zone_out.x, zone_out.y) then return zone_out.x, zone_out.y end end
+fight.enemies = function() return {} end
+NPC.IsStunned = function() return false end
+NPC.IsRunning = function() return false end
+HERO.x, HERO.y = 0, 0
+run.encounter, run.task, run.last_move = "combat_7_pie_catapults", "fight", nil
+zone_out = nil
+check("escape: nothing to do outside zones", spot.escape(HERO) == false and #esc == 0)
+zone_out = {x = 300, y = 0}
+check("escape: steps out", spot.escape(HERO) == true and run.task == "evade_zone")
+check("escape: a plain move the hazard clip leaves alone", esc[1] and esc[1].kind == ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION
+	and esc[1].skip == true and esc[1].pos.x == 300)
+NPC.IsRunning = function() return true end
+spot.escape(HERO)
+check("escape: the same move isn't re-sent while running", #esc == 1)
+run.task = "sideshow"
+check("escape: not in minigames", spot.escape(HERO) == false)
+run.task, run.encounter = "fight", "bonus_tight_rope"
+check("escape: not on the tight rope", spot.escape(HERO) == false)
+run.encounter = "combat_15_cogliacci"
+spot.active = true
+spot.point_inside = function(x) return x < 200 end
+check("escape: never out of the spotlight", spot.escape(HERO) == false)
+spot.active = false
+threat.escape, fight.enemies = real_escape, real_enemies
+
+-- ---------- damage coming in ----------
+HERO.hp, HERO.maxhp = 900, 1000
+GAME_TIME = 7000
+check("under fire: not when nothing hits", spot.under_fire(HERO) == false)
+threat.took(300)
+check("under fire: 300 in 2 s is 225 in the next 1.5 s, past 20% of max", spot.under_fire(HERO) == true)
+tick(3)
+check("under fire: over once the hits stop", spot.under_fire(HERO) == false)
+HERO.hp = 1000
 
 -- ---------- profiles ----------
 check("profile: Balanced by default", ui.profile:Get() == 1)
