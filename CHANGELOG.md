@@ -3,6 +3,18 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.4
+
+### Русский
+- «Тест отправки» сам создаёт файл с адресом в нужной папке, если его нет, — остаётся вписать адрес
+- Файл с адресом читается, как бы его ни сохранил Блокнот: с BOM, в UTF-16 или с двойным расширением .txt.txt
+- Сообщения о журналах на русском и с точной причиной: нет файла (с полным путём) или в нём нет адреса
+
+### English
+- "Test Sending" creates the address file in the right folder when it is missing; just write the address in
+- The address file is read however Notepad saved it: with a BOM, as UTF-16, or with a doubled .txt.txt extension
+- Run log messages follow the menu language and say exactly what is wrong: no file (with the full path) or no address in it
+
 ## 0.1.0-beta.3
 
 ### Русский

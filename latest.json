@@ -1,22 +1,20 @@
 {
-  "version": "0.1.0-beta.3",
-  "tag": "dark-carnival-v0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
+  "tag": "dark-carnival-v0.1.0-beta.4",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1354408,
-  "adler32": 2253078706,
+  "size": 1357115,
+  "adler32": 533672636,
   "date": "2026-12-10",
   "notes": {
     "ru": [
-      "Журналы забегов: каждый матч пишется в assets\\data\\dc_run_*.jsonl — этапы, ворота, дочистка, стаки, ульты, смерти с последними 10 секундами перед ними, покупки, ошибки",
-      "Отправка журналов на свой сервер: адрес в assets\\data\\dc_runs_endpoint.txt, кнопка «Тест отправки» в «Сервис → Отладка»",
-      "Обновлятор видит новую версию сразу после выхода: читает манифест мимо кэшей CDN и через GitHub API",
-      "Версия на плашке бота показывается так же, как в меню обновлений"
+      "«Тест отправки» сам создаёт файл с адресом в нужной папке, если его нет, — остаётся вписать адрес",
+      "Файл с адресом читается, как бы его ни сохранил Блокнот: с BOM, в UTF-16 или с двойным расширением .txt.txt",
+      "Сообщения о журналах на русском и с точной причиной: нет файла (с полным путём) или в нём нет адреса"
     ],
     "en": [
-      "Run logs: every match goes to assets\\data\\dc_run_*.jsonl — stages, gates, clear-before-exit, packs, ultimates, deaths with the 10 seconds before them, purchases, errors",
-      "Sending logs to your own server: address in assets\\data\\dc_runs_endpoint.txt, a \"Test Sending\" button under Service → Debug",
-      "The updater sees a new version right after release: it reads the manifest past CDN caches and through the GitHub API",
-      "The status pill shows the version the same way as the updates menu"
+      "\"Test Sending\" creates the address file in the right folder when it is missing; just write the address in",
+      "The address file is read however Notepad saved it: with a BOM, as UTF-16, or with a doubled .txt.txt extension",
+      "Run log messages follow the menu language and say exactly what is wrong: no file (with the full path) or no address in it"
     ]
   }
 }
