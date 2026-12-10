@@ -1,24 +1,28 @@
 {
-  "version": "0.1.0-beta.12",
-  "tag": "dark-carnival-v0.1.0-beta.12",
+  "version": "0.1.0-beta.13",
+  "tag": "dark-carnival-v0.1.0-beta.13",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1395165,
-  "adler32": 1202959580,
+  "size": 1402325,
+  "adler32": 3885445200,
   "date": "2026-12-11",
   "notes": {
     "ru": [
-      "Жизни больше не съедают всё золото: бот покупает жизнь раньше предметов, только когда осталась последняя; до максимума — в последней лавке перед Cogliacci и когда сборка готова. На сложности 5 Снайпер к 9-му раунду потратил на жизни 7200 золота и остался без единого готового предмета",
-      "Лавка считает жизни по сердцам у портретов: свой ряд сердец в лавке всегда показывал «2 из 3»",
-      "На низком HP в толпе бот больше не рвётся к открытому выходу и не стоит на месте: сначала отходит от толпы, дверь не закроется",
-      "На этапе с боссом на низком HP, если рядом никого, бот держится от босса подальше и подлечивается (до 8 с), а не идёт к нему",
-      "Журнал: сколько раз бот забрал управление у доджера"
+      "Arc Warden: купол (Magnetic Field) ставится под себя, когда начинается бой, а не на крипов",
+      "Arc Warden: бот управляет клоном (Tempest Double) — клон бьёт врага рядом с героем, кастует свои спелы и пользуется своими предметами, а без врагов идёт за героем, а не стоит там, где появился",
+      "Arc Warden: Tempest Double и Runic Infusion бот кастует рядом с собой, когда начинается серьёзный бой (босс, пачка или герой ранен), а не в середину толпы; руны бот подбирает",
+      "Клона бот не считает союзником: не ждёт его у барьера и в мини-играх, не бьёт в «Большой драке»",
+      "Тумблер «Выход из зон» (Бой): выключает наш выход из зон и перехват у доджера, тогда от зон уклоняется только доджер Umbrella. Анализатор делит матчи по этому тумблеру",
+      "Мячи Cogliacci — опасная зона: бот выходит из-под них сам, в том числе забирая управление у доджера",
+      "Журнал: у безымянных юнитов рядом с крупным ударом записываются класс и модификаторы — чтобы понять, чем бьёт колесо Cogliacci"
     ],
     "en": [
-      "Lives no longer eat all the gold: the bot buys a life before items only when one is left; it fills up in the last shop before Cogliacci and once the build is done. At difficulty 5 Sniper had spent 7200 gold on lives by round 9 and had not one finished item",
-      "The shop counts lives by the hearts under the portraits: its own row of hearts always read \"2 of 3\"",
-      "Low on health in a crowd the bot no longer pushes for the open exit or freezes there: it gets clear of the crowd first, the door stays open",
-      "Low on health on a boss stage with nobody else near, the bot keeps away from the boss to heal a bit (up to 8 s) instead of walking up to it",
-      "Run log: how many times the bot took over from the Dodger"
+      "Arc Warden: Magnetic Field goes under the hero once the fight is on, not onto the creeps",
+      "Arc Warden: the bot drives the Tempest Double: it hits the enemy near the hero, casts its own spells and uses its own items, and with no enemy around follows the hero instead of standing where it appeared",
+      "Arc Warden: Tempest Double and Runic Infusion go next to the hero once a real fight is on (a boss, a pack, or the hero hurt), not into the middle of the crowd; the bot picks up the runes",
+      "The double is not taken for a teammate: no waiting for it at the barrier or in minigames, no hitting it in Big Top Brawl",
+      "\"Step Out of Hazards\" switch (Combat): turns off our own step out of zones and the takeover from the Dodger, leaving zones to Umbrella's Dodger. The analyzer splits matches by it",
+      "Cogliacci's bouncing balls are hazard zones: the bot steps out from under them, taking over from the Dodger if needed",
+      "Run log: nameless units near a big hit are logged with their class and modifiers, to learn what Cogliacci's wheel hits with"
     ]
   }
 }
