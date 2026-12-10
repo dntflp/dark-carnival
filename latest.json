@@ -1,18 +1,22 @@
 {
-  "version": "0.1.0-beta.8",
-  "tag": "dark-carnival-v0.1.0-beta.8",
+  "version": "0.1.0-beta.9",
+  "tag": "dark-carnival-v0.1.0-beta.9",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1373000,
-  "adler32": 4236790538,
+  "size": 1378028,
+  "adler32": 2474741852,
   "date": "2026-12-10",
   "notes": {
     "ru": [
-      "Журнал матча закрывается и отправляется, даже если игру покинули с экрана итогов (быстрый выход): раньше он оставался открытым, и следующий матч дописывался в тот же неотправленный файл",
-      "Каждый матч — свой журнал: смена матча определяется по его ID и по игровому времени"
+      "Исправлена сложность: подсказки лавки и автозакуп смотрели статистику соседней, более сложной сложности",
+      "Plague Ward больше не считается сорвавшимся кастом и не блокируется (каст засчитывается и по заряду, и по мане)",
+      "Журнал больше не отклоняется из-за обрезанной русской буквы; сервер принимает такие журналы",
+      "Журнал: жизни в конце этапа, звёзды и их причины с экрана итогов раунда, какая часть тика тормозит"
     ],
     "en": [
-      "The match log is closed and sent even when the game is left from the result screen (fast leave): before, it stayed open and the next match was appended to the same unsent file",
-      "Every match gets its own log: a new match is told by its id and by the game clock"
+      "Difficulty fixed: shop hints and auto-buy were reading the stats of the next, harder difficulty",
+      "Plague Ward is no longer taken for a failed cast and held back (a used charge or spent mana counts too)",
+      "A log is no longer refused over a cut Cyrillic letter; the receiver accepts such logs",
+      "Run log: lives at the end of a stage, stars and what they are for from the round summary, which part of a tick is slow"
     ]
   }
 }

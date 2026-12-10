@@ -3,6 +3,20 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.9
+
+### Русский
+- Исправлена сложность: подсказки лавки и автозакуп смотрели статистику соседней, более сложной сложности
+- Plague Ward больше не считается сорвавшимся кастом и не блокируется (каст засчитывается и по заряду, и по мане)
+- Журнал больше не отклоняется из-за обрезанной русской буквы; сервер принимает такие журналы
+- Журнал: жизни в конце этапа, звёзды и их причины с экрана итогов раунда, какая часть тика тормозит
+
+### English
+- Difficulty fixed: shop hints and auto-buy were reading the stats of the next, harder difficulty
+- Plague Ward is no longer taken for a failed cast and held back (a used charge or spent mana counts too)
+- A log is no longer refused over a cut Cyrillic letter; the receiver accepts such logs
+- Run log: lives at the end of a stage, stars and what they are for from the round summary, which part of a tick is slow
+
 ## 0.1.0-beta.8
 
 ### Русский

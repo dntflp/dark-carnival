@@ -1,5 +1,5 @@
 
-local DC_VERSION = "0.1.0-beta.8"
+local DC_VERSION = "0.1.0-beta.9"
 -- how the version reads on screen, as the updater menu shows it: "0.1.0-beta.2" -> "0.1 beta 2"
 local DC_VERSION_LABEL = DC_VERSION:gsub("^(%d+%.%d+)%.0([%-]?)", "%1%2")
 	:gsub("%-(%a+)%.?(%d*)$", function(pre, n) return " " .. pre:lower() .. (n ~= "" and (" " .. n) or "") end)
