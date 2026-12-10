@@ -2292,12 +2292,17 @@ local THINKERS = {
 	modifier_dark_carnival_cogliacci_wheel_of_wonder_thinker = 300, -- estimate
 	modifier_dark_carnival_elite_meteoric_thinker = 275, -- estimate
 	modifier_dark_carnival_elite_shock_bolt_thinker = 200, -- estimate
+	modifier_dark_carnival_elite_shock_thinker = 200, -- estimate
+	modifier_dark_carnival_elite_explosive_thinker = 250, -- estimate
+	modifier_dark_carnival_gaoler_melee_smash_thinker = 250,
+	modifier_dark_carnival_naga_siren_ensnare_thinker = 250,
 }
 -- enemy thinkers that aren't ground to keep off: map-wide effects and markers
 local NOT_HAZARD = {
 	modifier_dark_carnival_cosmic_roshan_roar_thinker = true, -- radius 5000: the whole map
 	modifier_jack_in_the_box_dummy_thinker = true,
 	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
+	modifier_dark_carnival_broodmother_web = true, -- her web: radius 0, slows, no damage
 }
 local hazards, hazards_gen = {}, -1
 local reported = {}
@@ -2451,6 +2456,37 @@ function T.escape(list, x, y, ok)
 		if bx then return bx, by end
 	end
 	return nil
+end
+
+-- What stood around (x, y) when a big hit landed, for the run log: enemy units with the spell they
+-- were winding up, thinkers with their modifiers. Finds what a zone we don't know looks like.
+function T.surroundings(x, y, r)
+	local me = Heroes.GetLocal()
+	if not me then return {} end
+	local team, out = Entity.GetTeamNum(me), {}
+	for _, npc in ipairs(__world.npcs()) do
+		if Entity.IsAlive(npc) and Entity.GetTeamNum(npc) ~= team then
+			local p = Entity.GetAbsOrigin(npc)
+			local d = dist(p.x, p.y, x, y)
+			if d <= r then
+				local e = {name = (NPC.GetUnitName(npc) or "?"):gsub("^npc_dota_", ""), d = math.floor(d)}
+				if e.name == "thinker" then
+					local mods = {}
+					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
+					e.mods = table.concat(mods, ",")
+				else
+					for i = 0, 8 do
+						local ab = NPC.GetAbilityByIndex(npc, i)
+						if ab and Ability.IsInAbilityPhase(ab) then e.windup = Ability.GetName(ab); break end
+					end
+				end
+				out[#out + 1] = e
+				if #out >= 12 then break end
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.d < b.d end)
+	return out
 end
 
 -- register a thinker modifier as a hazard of radius r
@@ -8561,7 +8597,20 @@ function selfplay.OnEntityHurt(data)
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src
-	if logging then RUNLOG.hurt(key, data.damage) end
+	if logging then
+		RUNLOG.hurt(key, data.damage)
+		-- a fifth of our health in one hit: what was around, to learn the zones we don't know yet
+		local t = now()
+		if data.damage >= 0.2 * Entity.GetMaxHealth(hero) and t - (run.big_hit_t or -1) >= 1 then
+			run.big_hit_t = t
+			local pos = Entity.GetAbsOrigin(hero)
+			local sp = data.source and Entity.GetAbsOrigin(data.source)
+			RUNLOG.event("big_hit", {src = key, dmg = math.floor(data.damage), task = run.task,
+				hp = Entity.GetHealth(hero) / math.max(1, Entity.GetMaxHealth(hero)),
+				from = sp and math.floor((sp - pos):Length2D()) or nil,
+				in_zone = threat.hazard_at(pos.x, pos.y) > 0, around = threat.surroundings(pos.x, pos.y, 900)})
+		end
+	end
 	if debug then
 		run.hurt = run.hurt or {}
 		run.hurt[key] = (run.hurt[key] or 0) + data.damage
@@ -13049,7 +13098,8 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	-- low: break off and keep away from everything until healed a bit (or recover_max runs out),
 	-- instead of trading hits at 20-30% until the next blow lands
 	local D = TUNE.danger
-	if hp < D.low_hp and (melee_near > 0 or adjacent > 0) then
+	-- hurt in the last 3 s counts too: icicle bombs, cannons and shocks come from out of melee reach
+	if hp < D.low_hp and (melee_near > 0 or adjacent > 0 or threat.burn(3) > 0) then
 		run.recover_since = run.recover_since or t
 	elseif run.recover_since and (hp_frac(hero) >= D.recover_hp or t - run.recover_since > D.recover_max
 		or t < run.recover_since) then
@@ -13397,6 +13447,10 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	-- Stay aggressive on bosses (even at 18-30% HP when nothing melee is hugging us)
 	local min_chase_hp = (threatened == 0 and (ranged or is_boss_stage)) and (ranged and 0.18 or 0.24)
 		or (is_boss_stage and not run.survive_boss and 0.32 or 0.42)
+	-- a boss or a caster one-shots from a third of our health: heal up before walking back into it
+	if nearest and (nearest.big or nearest.caster) then
+		min_chase_hp = math.max(min_chase_hp, TUNE.danger.low_hp + 0.1)
+	end
 	if not target and nearest and hp >= min_chase_hp and not evade then
 		-- Never walk outside an active Puppet King spotlight safe circle — instead hug the nearest safe edge toward the boss!
 		if spot.active and not spot.point_inside(nearest.x, nearest.y, 44) then
@@ -20513,6 +20567,18 @@ local function selfplay_on_update_body()
 					if d_door <= 440 and hp_frac(hero) > 0.34 and dang <= 1.2 then
 						rush_door = true
 					end
+				end
+			end
+			-- the Dodger doesn't know the carnival's zones: standing in one with it steering us to ground
+			-- that is still inside (Cogliacci's wheel at difficulty 5), we step out ourselves
+			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) then
+				local hpos, tp = Entity.GetAbsOrigin(hero), ext.target_pos
+				if threat.hazard_at(hpos.x, hpos.y) > 0 and (not tp or threat.hazard_at(tp.x, tp.y) > 0)
+					and spot.escape(hero) then
+					ext.clear_dodge()
+					ext.ignore_until = t + 0.6
+					log("hazard the Dodger keeps us in: stepping out")
+					return
 				end
 			end
 			if not rush_door then

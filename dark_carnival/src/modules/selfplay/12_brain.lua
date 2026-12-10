@@ -1698,6 +1698,18 @@ local function selfplay_on_update_body()
 					end
 				end
 			end
+			-- the Dodger doesn't know the carnival's zones: standing in one with it steering us to ground
+			-- that is still inside (Cogliacci's wheel at difficulty 5), we step out ourselves
+			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) then
+				local hpos, tp = Entity.GetAbsOrigin(hero), ext.target_pos
+				if threat.hazard_at(hpos.x, hpos.y) > 0 and (not tp or threat.hazard_at(tp.x, tp.y) > 0)
+					and spot.escape(hero) then
+					ext.clear_dodge()
+					ext.ignore_until = t + 0.6
+					log("hazard the Dodger keeps us in: stepping out")
+					return
+				end
+			end
 			if not rush_door then
 				local dtask = ext.enabled() and (ext.reason == "manual" and "dodge_manual" or "dodge_ext") or "dodge"
 				if run.task ~= dtask then log("yield to dodger", dtask) end

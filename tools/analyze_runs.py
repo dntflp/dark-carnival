@@ -258,6 +258,26 @@ def report(runs):
             out.append(table(top(c), [head, "times"]))
         out.append("")
 
+    # --- big hits: what stood around when a fifth of our health went in one blow
+    hits = [e for r in runs for e in r["events"] if e["t"] == "big_hit"]
+    if hits:
+        by_src = defaultdict(list)
+        for e in hits:
+            by_src[str(e.get("src", "?"))].append(e)
+        rows = []
+        for src, es in sorted(by_src.items(), key=lambda kv: -sum(e.get("dmg") or 0 for e in kv[1])):
+            near = Counter()
+            for e in es:
+                for a in e.get("around") or []:
+                    near[a.get("mods") or (a.get("name", "?") + (" winding " + a["windup"] if a.get("windup") else ""))] += 1
+            froms = [e["from"] for e in es if isinstance(e.get("from"), (int, float))]
+            rows.append((src, len(es), round(sum(e.get("dmg") or 0 for e in es) / len(es)),
+                         round(sum(froms) / len(froms)) if froms else "?",
+                         pct(sum(1 for e in es if e.get("in_zone")), len(es)),
+                         "; ".join("%s ×%d" % kv for kv in near.most_common(4))))
+        out += ["## Big hits (a fifth of health or more)", "",
+                table(rows[:15], ["source", "hits", "avg dmg", "from (u)", "in a known zone", "around us"]), ""]
+
     # --- shop and NPCs
     buys = Counter(str(e.get("item", "?")) for r in runs for e in r["events"] if e["t"] == "buy" and not e.get("partial"))
     picks = Counter("%s #%s" % (e.get("npc", "?"), e.get("pick", "?")) for r in runs for e in r["events"] if e["t"] == "npc_pick")

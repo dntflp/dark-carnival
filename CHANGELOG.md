@@ -3,6 +3,22 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.11
+
+### Русский
+- Бот выходит из зоны и тогда, когда уклоняется доджер Umbrella: если доджер водит героя внутри известной зоны, бот забирает управление и выходит сам
+- На низком HP бот отходит и от урона издалека (бомбы, пушки, разряды), а не только когда рядом милишники
+- Не идёт на босса или кастера с HP ниже 40% (порог зависит от профиля), сначала подлечивается
+- Новые зоны: удар гаолера, сеть Наги, разряд и взрыв элиток; паутина Бруды зоной не считается
+- Журнал: каждый удар на пятую часть HP и больше записывается вместе с тем, что было вокруг, — чтобы узнать зоны, которых бот пока не видит (колесо Cogliacci)
+
+### English
+- The bot steps out of a hazard even while Umbrella's Dodger is dodging: when the Dodger keeps the hero inside a known zone, the bot takes over and walks out
+- At low health the bot backs off from damage at range too (bombs, cannons, shocks), not only with melee around
+- It doesn't walk into a boss or a caster under 40% health (the line depends on the profile); it heals up first
+- New zones: the gaoler's smash, Naga's net, the elites' shock and blast; Broodmother's web is not a zone
+- Run log: every hit of a fifth of health or more is logged with what stood around, to learn the zones the bot can't see yet (Cogliacci's wheel)
+
 ## 0.1.0-beta.10
 
 ### Русский

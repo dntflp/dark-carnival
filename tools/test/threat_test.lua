@@ -172,6 +172,12 @@ check("escape: a spot out of the zone", ex and threat.hazard_at(ex, ey) == 0, ex
 check("escape: the nearest ring that has one", ex and math.sqrt((ex - 1000) ^ 2 + ey ^ 2) <= 450)
 check("escape: nothing when already safe", threat.escape({}, 3000, 3000) == nil)
 check("escape: honours veto", threat.escape({}, 1000, 0, function() return false end) == nil)
+
+-- what stood around a big hit: nearest first, thinkers with their modifiers
+local around = threat.surroundings(1000, 100, 900)
+check("surroundings: thinkers within reach, nearest first", #around >= 1 and around[1].d == 100
+	and around[1].mods == "modifier_giant_clown_melee_smash_thinker" and around[1].name == "thinker", #around)
+check("surroundings: nothing out of reach", #threat.surroundings(5000, 5000, 900) == 0)
 for _, th in ipairs({t1, t2, t3, t4}) do th.x = 90000 end
 NPC.GetModifiers = function() return {} end
 __world.gen = __world.gen + 1

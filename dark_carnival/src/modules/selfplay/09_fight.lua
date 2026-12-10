@@ -1251,7 +1251,8 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	-- low: break off and keep away from everything until healed a bit (or recover_max runs out),
 	-- instead of trading hits at 20-30% until the next blow lands
 	local D = TUNE.danger
-	if hp < D.low_hp and (melee_near > 0 or adjacent > 0) then
+	-- hurt in the last 3 s counts too: icicle bombs, cannons and shocks come from out of melee reach
+	if hp < D.low_hp and (melee_near > 0 or adjacent > 0 or threat.burn(3) > 0) then
 		run.recover_since = run.recover_since or t
 	elseif run.recover_since and (hp_frac(hero) >= D.recover_hp or t - run.recover_since > D.recover_max
 		or t < run.recover_since) then
@@ -1599,6 +1600,10 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	-- Stay aggressive on bosses (even at 18-30% HP when nothing melee is hugging us)
 	local min_chase_hp = (threatened == 0 and (ranged or is_boss_stage)) and (ranged and 0.18 or 0.24)
 		or (is_boss_stage and not run.survive_boss and 0.32 or 0.42)
+	-- a boss or a caster one-shots from a third of our health: heal up before walking back into it
+	if nearest and (nearest.big or nearest.caster) then
+		min_chase_hp = math.max(min_chase_hp, TUNE.danger.low_hp + 0.1)
+	end
 	if not target and nearest and hp >= min_chase_hp and not evade then
 		-- Never walk outside an active Puppet King spotlight safe circle — instead hug the nearest safe edge toward the boss!
 		if spot.active and not spot.point_inside(nearest.x, nearest.y, 44) then

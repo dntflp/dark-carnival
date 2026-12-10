@@ -714,7 +714,20 @@ function selfplay.OnEntityHurt(data)
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src
-	if logging then RUNLOG.hurt(key, data.damage) end
+	if logging then
+		RUNLOG.hurt(key, data.damage)
+		-- a fifth of our health in one hit: what was around, to learn the zones we don't know yet
+		local t = now()
+		if data.damage >= 0.2 * Entity.GetMaxHealth(hero) and t - (run.big_hit_t or -1) >= 1 then
+			run.big_hit_t = t
+			local pos = Entity.GetAbsOrigin(hero)
+			local sp = data.source and Entity.GetAbsOrigin(data.source)
+			RUNLOG.event("big_hit", {src = key, dmg = math.floor(data.damage), task = run.task,
+				hp = Entity.GetHealth(hero) / math.max(1, Entity.GetMaxHealth(hero)),
+				from = sp and math.floor((sp - pos):Length2D()) or nil,
+				in_zone = threat.hazard_at(pos.x, pos.y) > 0, around = threat.surroundings(pos.x, pos.y, 900)})
+		end
+	end
 	if debug then
 		run.hurt = run.hurt or {}
 		run.hurt[key] = (run.hurt[key] or 0) + data.damage

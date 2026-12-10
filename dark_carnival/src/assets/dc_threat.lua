@@ -299,12 +299,17 @@ local THINKERS = {
 	modifier_dark_carnival_cogliacci_wheel_of_wonder_thinker = 300, -- estimate
 	modifier_dark_carnival_elite_meteoric_thinker = 275, -- estimate
 	modifier_dark_carnival_elite_shock_bolt_thinker = 200, -- estimate
+	modifier_dark_carnival_elite_shock_thinker = 200, -- estimate
+	modifier_dark_carnival_elite_explosive_thinker = 250, -- estimate
+	modifier_dark_carnival_gaoler_melee_smash_thinker = 250,
+	modifier_dark_carnival_naga_siren_ensnare_thinker = 250,
 }
 -- enemy thinkers that aren't ground to keep off: map-wide effects and markers
 local NOT_HAZARD = {
 	modifier_dark_carnival_cosmic_roshan_roar_thinker = true, -- radius 5000: the whole map
 	modifier_jack_in_the_box_dummy_thinker = true,
 	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
+	modifier_dark_carnival_broodmother_web = true, -- her web: radius 0, slows, no damage
 }
 local hazards, hazards_gen = {}, -1
 local reported = {}
@@ -458,6 +463,37 @@ function T.escape(list, x, y, ok)
 		if bx then return bx, by end
 	end
 	return nil
+end
+
+-- What stood around (x, y) when a big hit landed, for the run log: enemy units with the spell they
+-- were winding up, thinkers with their modifiers. Finds what a zone we don't know looks like.
+function T.surroundings(x, y, r)
+	local me = Heroes.GetLocal()
+	if not me then return {} end
+	local team, out = Entity.GetTeamNum(me), {}
+	for _, npc in ipairs(__world.npcs()) do
+		if Entity.IsAlive(npc) and Entity.GetTeamNum(npc) ~= team then
+			local p = Entity.GetAbsOrigin(npc)
+			local d = dist(p.x, p.y, x, y)
+			if d <= r then
+				local e = {name = (NPC.GetUnitName(npc) or "?"):gsub("^npc_dota_", ""), d = math.floor(d)}
+				if e.name == "thinker" then
+					local mods = {}
+					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
+					e.mods = table.concat(mods, ",")
+				else
+					for i = 0, 8 do
+						local ab = NPC.GetAbilityByIndex(npc, i)
+						if ab and Ability.IsInAbilityPhase(ab) then e.windup = Ability.GetName(ab); break end
+					end
+				end
+				out[#out + 1] = e
+				if #out >= 12 then break end
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.d < b.d end)
+	return out
 end
 
 -- register a thinker modifier as a hazard of radius r
