@@ -1,20 +1,16 @@
 {
-  "version": "0.1.0-beta.4",
-  "tag": "dark-carnival-v0.1.0-beta.4",
+  "version": "0.1.0-beta.5",
+  "tag": "dark-carnival-v0.1.0-beta.5",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1357115,
-  "adler32": 533672636,
+  "size": 1358079,
+  "adler32": 3461771651,
   "date": "2026-12-10",
   "notes": {
     "ru": [
-      "«Тест отправки» сам создаёт файл с адресом в нужной папке, если его нет, — остаётся вписать адрес",
-      "Файл с адресом читается, как бы его ни сохранил Блокнот: с BOM, в UTF-16 или с двойным расширением .txt.txt",
-      "Сообщения о журналах на русском и с точной причиной: нет файла (с полным путём) или в нём нет адреса"
+      "Журнал матча, оборванного вылетом или закрытием Dota, при следующем запуске закрывается с пометкой «прерван» и всё равно отправляется"
     ],
     "en": [
-      "\"Test Sending\" creates the address file in the right folder when it is missing; just write the address in",
-      "The address file is read however Notepad saved it: with a BOM, as UTF-16, or with a doubled .txt.txt extension",
-      "Run log messages follow the menu language and say exactly what is wrong: no file (with the full path) or no address in it"
+      "A match cut short by a crash or by closing Dota is closed as \"interrupted\" on the next start and still gets sent"
     ]
   }
 }

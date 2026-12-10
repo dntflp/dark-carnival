@@ -3,6 +3,14 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.5
+
+### Русский
+- Журнал матча, оборванного вылетом или закрытием Dota, при следующем запуске закрывается с пометкой «прерван» и всё равно отправляется
+
+### English
+- A match cut short by a crash or by closing Dota is closed as "interrupted" on the next start and still gets sent
+
 ## 0.1.0-beta.4
 
 ### Русский
