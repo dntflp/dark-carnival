@@ -18,7 +18,7 @@ check("vparse rejects unknown pre-release", U.vparse("0.1.0-gamma") == nil and U
 check("vlabel beta", U.vlabel("0.1.0-beta") == "0.1 beta", U.vlabel("0.1.0-beta"))
 check("vlabel plain", U.vlabel("1.2.3") == "1.2.3")
 check("vlabel rc.2", U.vlabel("1.0.0-rc.2") == "1.0 rc 2", U.vlabel("1.0.0-rc.2"))
-check("header label", DC_VERSION_LABEL == "0.1 beta" or not DC_VERSION:find("^0%.1%.0%-beta$"), DC_VERSION_LABEL)
+check("status pill label matches the updater's", DC_VERSION_LABEL == U.vlabel(DC_VERSION), DC_VERSION_LABEL .. " vs " .. U.vlabel(DC_VERSION))
 
 -- ---------- checksum (reference values from zlib.adler32) ----------
 check("adler32 empty", U.adler32("") == 1)

@@ -1,7 +1,8 @@
 
 local DC_VERSION = "0.1.0-beta"
--- how the version reads on screen: "0.1.0-beta" -> "0.1 beta"
-local DC_VERSION_LABEL = DC_VERSION:gsub("^(%d+%.%d+)%.0%-", "%1-"):gsub("%-", " ")
+-- how the version reads on screen, as the updater menu shows it: "0.1.0-beta.2" -> "0.1 beta 2"
+local DC_VERSION_LABEL = DC_VERSION:gsub("^(%d+%.%d+)%.0([%-]?)", "%1%2")
+	:gsub("%-(%a+)%.?(%d*)$", function(pre, n) return " " .. pre:lower() .. (n ~= "" and (" " .. n) or "") end)
 
 local __loaders, __loaded = {}, {}
 local function __require(name)
