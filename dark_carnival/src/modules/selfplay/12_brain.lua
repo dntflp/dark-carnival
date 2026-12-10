@@ -1520,6 +1520,8 @@ local function think(hero)
 		run.was_dead, run.revived, run.revive_cast, run.revive_step, run.revive_done_at = false, now(), nil, 0, nil
 	end
 	if ui.level:Get() and level_up(hero) then return end
+	-- Arc Warden's double fights next to us
+	if ui.fight:Get() and not run.in_airlock then pcall(fight.double_step, hero, TAG, ext.enabled()) end
 	if fight.busy(hero) then return end
 	if ui.fight:Get() and fight.recall_chakram(hero, TAG, ext.enabled()) then
 		log("recall chakram")

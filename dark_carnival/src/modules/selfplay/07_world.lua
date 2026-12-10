@@ -51,7 +51,8 @@ function plates.ally_info(hero)
 		return false
 	end
 	for _, u in ipairs(__world.npcs()) do
-		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u) then
+		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u)
+			and not fight.is_double(u) then
 			local p = Entity.GetAbsOrigin(u)
 			local is_rope_r = NPC.HasModifier(u, "modifier_dark_carnival_tight_rope_ready")
 			local is_r = is_rope_r or (NPC.HasModifier(u, PLATE) and not at_old_start(p))
@@ -741,6 +742,21 @@ local function nearest_pickup(hero, radius, opts)
 				end
 			end
 		end
+		-- runes: Arc Warden's Runic Infusion drops them next to us
+		if Runes and Runes.GetAll then
+			local ok_rn, rlist = pcall(Runes.GetAll)
+			if ok_rn and type(rlist) == "table" then
+				for _, rn in pairs(rlist) do
+					if rn and Entity.IsEntity(rn) then
+						local idx = Entity.GetIndex(rn)
+						if not seen[idx] then
+							seen[idx] = true
+							list[#list + 1] = {e = rn, idx = idx, rune = true}
+						end
+					end
+				end
+			end
+		end
 		if PhysicalItems and PhysicalItems.GetAll then
 			local ok_pi, plist = pcall(PhysicalItems.GetAll)
 			if ok_pi and type(plist) == "table" then
@@ -787,6 +803,7 @@ local function nearest_pickup(hero, radius, opts)
 						run.pickup_skip[idx] = true
 					else
 						local kind, desc = plates.classify_pickup(e)
+						if rec.rune then kind = "rune" end
 						-- One-time debug inspect of unknown pickup models so we can expand classify_pickup if needed
 						if kind == "other" and ui.debug and ui.debug:Get() then
 							run.pickup_seen_dbg = run.pickup_seen_dbg or {}
@@ -834,6 +851,7 @@ local function nearest_pickup(hero, radius, opts)
 									or (kind == "affix" and -220)
 									or (kind == "tome" and -200)
 									or (kind == "hp" and hp < 0.48 and -520)
+									or (kind == "rune" and -300)
 									or 0
 							end
 							local sc = d + bonus
@@ -903,7 +921,13 @@ function plates.approach_pickup(hero, e, info, max_walk_s)
 	end
 
 	set_task("pickup")
-	if is_phys and d <= 260 then
+	if kind == "rune" and d <= 400 then
+		-- a rune isn't picked up by walking over it: it takes the pickup order
+		if t >= (pw.clicked or 0) then
+			pw.clicked = t + 0.45
+			order(ORDER.DOTA_UNIT_ORDER_PICKUP_RUNE or 13, e)
+		end
+	elseif is_phys and d <= 260 then
 		if t >= (pw.clicked or 0) then
 			pw.clicked = t + 0.45
 			if ORDER.DOTA_UNIT_ORDER_PICKUP_ITEM then

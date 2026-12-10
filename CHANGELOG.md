@@ -3,6 +3,26 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.13
+
+### Русский
+- Arc Warden: купол (Magnetic Field) ставится под себя, когда начинается бой, а не на крипов
+- Arc Warden: бот управляет клоном (Tempest Double) — клон бьёт врага рядом с героем, кастует свои спелы и пользуется своими предметами, а без врагов идёт за героем, а не стоит там, где появился
+- Arc Warden: Tempest Double и Runic Infusion бот кастует рядом с собой, когда начинается серьёзный бой (босс, пачка или герой ранен), а не в середину толпы; руны бот подбирает
+- Клона бот не считает союзником: не ждёт его у барьера и в мини-играх, не бьёт в «Большой драке»
+- Тумблер «Выход из зон» (Бой): выключает наш выход из зон и перехват у доджера, тогда от зон уклоняется только доджер Umbrella. Анализатор делит матчи по этому тумблеру
+- Мячи Cogliacci — опасная зона: бот выходит из-под них сам, в том числе забирая управление у доджера
+- Журнал: у безымянных юнитов рядом с крупным ударом записываются класс и модификаторы — чтобы понять, чем бьёт колесо Cogliacci
+
+### English
+- Arc Warden: Magnetic Field goes under the hero once the fight is on, not onto the creeps
+- Arc Warden: the bot drives the Tempest Double: it hits the enemy near the hero, casts its own spells and uses its own items, and with no enemy around follows the hero instead of standing where it appeared
+- Arc Warden: Tempest Double and Runic Infusion go next to the hero once a real fight is on (a boss, a pack, or the hero hurt), not into the middle of the crowd; the bot picks up the runes
+- The double is not taken for a teammate: no waiting for it at the barrier or in minigames, no hitting it in Big Top Brawl
+- "Step Out of Hazards" switch (Combat): turns off our own step out of zones and the takeover from the Dodger, leaving zones to Umbrella's Dodger. The analyzer splits matches by it
+- Cogliacci's bouncing balls are hazard zones: the bot steps out from under them, taking over from the Dodger if needed
+- Run log: nameless units near a big hit are logged with their class and modifiers, to learn what Cogliacci's wheel hits with
+
 ## 0.1.0-beta.12
 
 ### Русский

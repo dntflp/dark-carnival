@@ -76,7 +76,9 @@ def report(runs):
         diff = str(start.get("difficulty") or "?")
         if start.get("difficulty_raw") is not None:
             diff += " (lobby %s)" % start["difficulty_raw"]
-        key = (hero, PROFILES.get(start.get("profile"), "?"), diff)
+        # our own step out of hazards (menu switch since beta 13; on before it)
+        hz = (start.get("settings") or {}).get("hazard_dodge")
+        key = (hero, PROFILES.get(start.get("profile"), "?"), diff, "off" if hz is False else "on")
         g = groups[key]
         g["runs"] += 1
         if end.get("reason") == "interrupted" or not end:
@@ -90,11 +92,11 @@ def report(runs):
         if ev and isinstance(ev[-1].get("gt"), (int, float)) and isinstance(ev[0].get("gt"), (int, float)):
             g["mins"].append((ev[-1]["gt"] - ev[0]["gt"]) / 60)
     rows = []
-    for (hero, prof, diff), g in sorted(groups.items(), key=lambda kv: -kv[1]["runs"]):
+    for (hero, prof, diff, hz), g in sorted(groups.items(), key=lambda kv: -kv[1]["runs"]):
         avg = lambda xs: "%.1f" % (sum(xs) / len(xs)) if xs else "-"
-        rows.append((hero, prof, diff, g["runs"], avg(g["rounds"]), "%d/%d" % (g["won"], g["known"]) if g["known"] else "-",
+        rows.append((hero, prof, diff, hz, g["runs"], avg(g["rounds"]), "%d/%d" % (g["won"], g["known"]) if g["known"] else "-",
                      "%.1f" % (g["deaths"] / g["runs"]), avg(g["mins"]), g["cut"]))
-    out += ["## Outcome", "", table(rows, ["hero", "profile", "difficulty", "runs", "avg round", "won", "deaths/run", "minutes",
+    out += ["## Outcome", "", table(rows, ["hero", "profile", "difficulty", "own hazard step", "runs", "avg round", "won", "deaths/run", "minutes",
                                             "interrupted"]), ""]
 
     # --- deaths
@@ -272,7 +274,10 @@ def report(runs):
             near = Counter()
             for e in es:
                 for a in e.get("around") or []:
-                    near[a.get("mods") or (a.get("name", "?") + (" winding " + a["windup"] if a.get("windup") else ""))] += 1
+                    if a.get("name") == "":
+                        near["(nameless %s: %s)" % (a.get("class", "?"), a.get("mods") or "-")] += 1
+                    else:
+                        near[a.get("mods") or (a.get("name", "?") + (" winding " + a["windup"] if a.get("windup") else ""))] += 1
             froms = [e["from"] for e in es if isinstance(e.get("from"), (int, float))]
             rows.append((src, len(es), round(sum(e.get("dmg") or 0 for e in es) / len(es)),
                          round(sum(froms) / len(froms)) if froms else "?",

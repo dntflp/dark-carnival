@@ -48,6 +48,7 @@ do
 	ui.level = switch(combat, "Level Spells", true, "\u{f062}", S.level, S.level_tip)
 	ui.stack = switch(combat, "Stack & Burst", true, "\u{f1e0}", S.stack, S.stack_tip)
 	ui.spotlight = switch(combat, "Boss Spotlight", true, "\u{f185}", S.spotlight, S.spotlight_tip)
+	ui.hazard_dodge = switch(combat, "Step Out of Hazards", true, "\u{f071}", S.hazard_dodge, S.hazard_dodge_tip)
 
 	ui.objectives = switch(quests, "Objectives", true, "\u{f0ae}", S.objectives, S.objectives_tip)
 	ui.optional = switch(quests, "Optional Objectives", true, "\u{f005}", S.optional, S.optional_tip)

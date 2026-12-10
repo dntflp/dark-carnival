@@ -2304,6 +2304,11 @@ local NOT_HAZARD = {
 	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
 	modifier_dark_carnival_broodmother_web = true, -- her web: radius 0, slows, no damage
 }
+-- enemy units that are themselves the danger, by a piece of the unit name -> radius around them:
+-- Cogliacci's bouncing balls hit for 1000-1200 within 130-200 of the hero (beta 12 log)
+local HAZARD_UNITS = {
+	bounce_ball = 200,
+}
 local hazards, hazards_gen = {}, -1
 local reported = {}
 local radius_cache = {} -- ability name -> radius read from it
@@ -2407,6 +2412,10 @@ local function rebuild_hazards()
 					end
 				end
 			else
+				local un = NPC.GetUnitName(npc) or ""
+				for piece, r in pairs(HAZARD_UNITS) do
+					if un:find(piece, 1, true) then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+				end
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)
 					if ab and Ability.IsInAbilityPhase(ab) then
@@ -2470,7 +2479,13 @@ function T.surroundings(x, y, r)
 			local d = dist(p.x, p.y, x, y)
 			if d <= r then
 				local e = {name = (NPC.GetUnitName(npc) or "?"):gsub("^npc_dota_", ""), d = math.floor(d)}
-				if e.name == "thinker" then
+				if e.name == "" then
+					-- nameless: what Cogliacci's wheel hits with is one of these; its class and modifiers tell it
+					e.class = Entity.GetClassName(npc)
+					local mods = {}
+					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
+					e.mods = table.concat(mods, ",")
+				elseif e.name == "thinker" then
 					local mods = {}
 					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
 					e.mods = table.concat(mods, ",")
@@ -2885,7 +2900,7 @@ function fight.enemies(hero, center, radius)
 	local list = NPCs.InRadius(center, radius, Entity.GetTeamNum(hero), Enum.TeamType.TEAM_ENEMY, true, true) or {}
 	if fight.brawl then
 		for _, npc in ipairs(NPCs.InRadius(center, radius, Entity.GetTeamNum(hero), Enum.TeamType.TEAM_FRIEND, true, true) or {}) do
-			if npc ~= hero and NPC.IsHero(npc) and not NPC.IsIllusion(npc) then list[#list + 1] = npc end
+			if npc ~= hero and NPC.IsHero(npc) and not NPC.IsIllusion(npc) and not fight.is_double(npc) then list[#list + 1] = npc end
 		end
 	end
 	for _, npc in ipairs(list) do
@@ -3009,6 +3024,18 @@ function fight.spell_info(ability)
 	if ability_name:find("ion_shell", 1, true) or ability_name:find("bristling_shield", 1, true) then
 		-- Dark Seer's shell («щиток»): a carrier buff; it wants a DURABLE FRIENDLY BODY, never a creep.
 		info.kind = "shell"
+		return info
+	end
+	if ability_name:find("arc_warden_tempest_double", 1, true) or ability_name:find("arc_warden_summon_runes", 1, true) then
+		-- Arc Warden's double and Runic Infusion's runes come out next to us: we fight beside the
+		-- double and walk over the runes, so neither goes into the middle of the pack
+		info.kind = "summon"
+		info.flags = flags
+		return info
+	end
+	if ability_name:find("magnetic_field", 1, true) then
+		-- Arc Warden's Magnetic Field: a dome to stand in, not a circle to drop on the creeps
+		info.kind = "dome"
 		return info
 	end
 	if is_save(Ability.GetName(ability)) then
@@ -3376,7 +3403,9 @@ local function issued(ability, kind, hits, target)
 		report_cast(ability, kind, hits)
 		return
 	end
-	local caster = Heroes.GetLocal()
+	-- the double's spells are checked against the double's mana
+	local ok_o, owner = pcall(Ability.GetOwner, ability)
+	local caster = ok_o and owner or Heroes.GetLocal()
 	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
 		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE,
 		charges = charges_of(ability), caster = caster, mana = caster and NPC.GetMana(caster) or nil,
@@ -3584,6 +3613,30 @@ function fight.cast_spell(ability, ctx)
 			shell_mem.ally[Entity.GetIndex(best)] = t
 			for k, v in pairs(shell_mem.ally) do if t - v > 30 then shell_mem.ally[k] = nil end end
 		end
+		return true
+	elseif info.kind == "summon" then
+		-- once a fight worth it is on: a boss, a pack, or us getting hurt
+		local near = fight.nearest(hx, hy, units)
+		if not near or dist(hx, hy, near.x, near.y) > math.max(fighting_range(ctx), 800) then return false end
+		if not (ctx.big or #units >= 3 or ctx.hp < 0.6) then return false end
+		if has(info.flags, B_UNIT) then
+			Ability.CastTarget(ability, hero, false, ctx.push == true, true, ctx.tag)
+			mark(ability)
+		elseif has(info.flags, B_POINT) then
+			cast_point(ability, hx, hy, ctx)
+		else
+			Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
+			mark(ability)
+		end
+		issued(ability, "summon", #units)
+		return true
+	elseif info.kind == "dome" then
+		-- under our own feet once the fight is on, so we fight from inside it
+		local near = fight.nearest(hx, hy, units)
+		local reach = math.max(fighting_range(ctx), 700)
+		if not near or dist(hx, hy, near.x, near.y) > reach then return false end
+		if not (ctx.big or #units >= 2 or ctx.hp < 0.65) then return false end
+		cast_point(ability, hx, hy, ctx)
 		return true
 	elseif info.kind == "toggle" then
 		if Ability.GetToggleState(ability) then return false end
@@ -4848,6 +4901,72 @@ function fight.hero_spells(hero)
 	return out
 end
 
+
+-- Arc Warden's Tempest Double: our clone, a hero of our own we have to give orders to, or it
+-- stands where it appeared. It hits what is nearest the hero, casts its own spells, and keeps up.
+local double_mem = {next = 0}
+
+-- a Tempest Double (ours or a teammate's): a hero to give orders to, not a teammate to wait for
+---@param npc userdata
+---@return boolean
+function fight.is_double(npc)
+	if not (NPC.GetUnitName(npc) or ""):find("arc_warden", 1, true) then return false end
+	for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
+		if (Modifier.GetName(m) or ""):find("tempest", 1, true) then return true end
+	end
+	return false
+end
+
+local function find_double(hero)
+	local name, team = NPC.GetUnitName(hero), Entity.GetTeamNum(hero)
+	for _, h in ipairs(Heroes.GetAll() or {}) do
+		if h ~= hero and Entity.IsAlive(h) and Entity.GetTeamNum(h) == team and NPC.GetUnitName(h) == name
+			and fight.is_double(h) then
+			return h
+		end
+	end
+	return nil
+end
+
+---@param hero userdata
+---@param tag string
+---@param push boolean|nil
+function fight.double_step(hero, tag, push)
+	local t = GameRules.GetGameTime()
+	if t < double_mem.next and t > double_mem.next - 5 then return end
+	double_mem.next = t + 0.35
+	if not NPC.GetUnitName(hero):find("arc_warden", 1, true) then return end
+	local double = find_double(hero)
+	if not double then return end
+	local player = Players.GetLocal()
+	local issuer = Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY
+	local hp, dp = Entity.GetAbsOrigin(hero), Entity.GetAbsOrigin(double)
+	local units = fight.enemies(double, hp, 900)
+	if #units > 0 and not NPC.IsStunned(double) then
+		local ctx = fight.context(double, units, nil, tag, push)
+		ctx.caster = true
+		for _, ab in ipairs(fight.hero_spells(double)) do
+			-- not its own ult: a double can't make another
+			if not (Ability.GetName(ab) or ""):find("tempest_double", 1, true) and fight.cast_spell(ab, ctx) then return end
+		end
+		-- its copies of our items too (Mjollnir, Hurricane, ...), nothing that spends charges we own
+		for _, it in ipairs(fight.items_in_order(double, function(_, spec) return spec.role ~= "heal" and spec.role ~= "midas" end)) do
+			if fight.use_item(it, ctx) then return end
+		end
+		local near = fight.nearest(dp.x, dp.y, units)
+		if near and double_mem.target ~= near.npc or t - (double_mem.attack_at or 0) > 2 then
+			double_mem.target, double_mem.attack_at = near and near.npc, t
+			if near then
+				Player.PrepareUnitOrders(player, Enum.UnitOrder.DOTA_UNIT_ORDER_ATTACK_TARGET, near.npc, Vector(0, 0, 0), nil,
+					issuer, double, false, false, push == true, true, tag)
+			end
+		end
+	elseif dist(hp.x, hp.y, dp.x, dp.y) > 450 then
+		double_mem.target = nil
+		Player.PrepareUnitOrders(player, Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, hp, nil,
+			issuer, double, false, false, push == true, true, tag)
+	end
+end
 
 -- Calls a chakram we threw back once nothing is left under it, once we have walked off from it,
 -- or when mana is running out. One the player threw by hand is left alone.
@@ -6387,6 +6506,7 @@ local TEXT = {
 		party_roles = "Party Roles", party_roles_tip = "Splits objectives across teammates: 1 per button, 2 capture / 2 guard on rings.\nCapturers fall back to fight or kite if swarmed or low HP.",
 		sideshows = "Minigames", sideshows_tip = "Walks into bonus stages and steps on start buttons.\nSelf-Play does not play: Globe, Tightrope, Cannonball, Unicycle and Mystery Boxes are all played by Umbrella's built-in auto-play; the bot only walks in and waits out the round. Brawl is fought automatically.",
 	spotlight = "Boss Spotlight", spotlight_tip = "Moves into Puppet King's safe ring when it spawns far away.",
+	hazard_dodge = "Step Out of Hazards", hazard_dodge_tip = "The bot steps out of the carnival's zones itself (pies, smashes, pools, Cogliacci's balls), taking over from Umbrella's Dodger when it keeps the hero inside. Off: zones are left to Umbrella's Dodger.",
 		boss_coins = "Boss Coins", boss_coins_tip = "Collects coins dropped during boss phases and after the kill.",
 		gather_phase = {pull = "pulling", collapse = "closing in"},
 		runlog = "Record Runs", runlog_tip = "Writes every match to assets\\data\\dc_run_*.jsonl (the last 30 are kept): stages, deaths with the last 10 s before them, packs, purchases, errors.\nIf assets\\data\\dc_runs_endpoint.txt holds an address (http://192.168.2.51:8797), finished matches are sent there.\nOnly your hero and what happened in the run; no Steam id or names.",
@@ -6445,6 +6565,7 @@ local TEXT = {
 		party_roles = "Роли в пати", party_roles_tip = "Распределяет команду по целям: по 1 на кнопку, 2 захват / 2 охрана на точках.\nПри низком HP или толпе захватывающий отходит и отбивается.",
 		sideshows = "Мини-игры", sideshows_tip = "Заходит на мини-игры и встаёт на стартовые кнопки.\nСам не играет: шары, канат, пушка, велик и шкатулки — встроенная автоигра Umbrella, бот только подходит и ждёт конца. Арену держит сам.",
 	spotlight = "Прожектор босса", spotlight_tip = "Заводит героя в безопасный круг Короля кукол, если он далеко.",
+	hazard_dodge = "Выход из зон", hazard_dodge_tip = "Бот сам выходит из зон карнавала (пироги, удары, лужи, мячи Cogliacci) и забирает управление у доджера Umbrella, если тот держит героя внутри. Выкл.: от зон уклоняется только доджер Umbrella.",
 		boss_coins = "Монеты с босса", boss_coins_tip = "Собирает монеты на фазах босса и сразу после его убийства.",
 		gather_phase = {pull = "отбег", collapse = "сбор"},
 		runlog = "Запись забегов", runlog_tip = "Пишет каждый матч в assets\\data\\dc_run_*.jsonl (хранятся последние 30): этапы, смерти с последними 10 с перед ними, стаки, покупки, ошибки.\nЕсли в assets\\data\\dc_runs_endpoint.txt указан адрес (http://192.168.2.51:8797), законченные матчи отправляются туда.\nТолько твой герой и события забега, без SteamID и ников.",
@@ -6544,6 +6665,7 @@ do
 	ui.level = switch(combat, "Level Spells", true, "\u{f062}", S.level, S.level_tip)
 	ui.stack = switch(combat, "Stack & Burst", true, "\u{f1e0}", S.stack, S.stack_tip)
 	ui.spotlight = switch(combat, "Boss Spotlight", true, "\u{f185}", S.spotlight, S.spotlight_tip)
+	ui.hazard_dodge = switch(combat, "Step Out of Hazards", true, "\u{f071}", S.hazard_dodge, S.hazard_dodge_tip)
 
 	ui.objectives = switch(quests, "Objectives", true, "\u{f0ae}", S.objectives, S.objectives_tip)
 	ui.optional = switch(quests, "Optional Objectives", true, "\u{f005}", S.optional, S.optional_tip)
@@ -8843,7 +8965,8 @@ function plates.ally_info(hero)
 		return false
 	end
 	for _, u in ipairs(__world.npcs()) do
-		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u) then
+		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u)
+			and not fight.is_double(u) then
 			local p = Entity.GetAbsOrigin(u)
 			local is_rope_r = NPC.HasModifier(u, "modifier_dark_carnival_tight_rope_ready")
 			local is_r = is_rope_r or (NPC.HasModifier(u, PLATE) and not at_old_start(p))
@@ -9533,6 +9656,21 @@ local function nearest_pickup(hero, radius, opts)
 				end
 			end
 		end
+		-- runes: Arc Warden's Runic Infusion drops them next to us
+		if Runes and Runes.GetAll then
+			local ok_rn, rlist = pcall(Runes.GetAll)
+			if ok_rn and type(rlist) == "table" then
+				for _, rn in pairs(rlist) do
+					if rn and Entity.IsEntity(rn) then
+						local idx = Entity.GetIndex(rn)
+						if not seen[idx] then
+							seen[idx] = true
+							list[#list + 1] = {e = rn, idx = idx, rune = true}
+						end
+					end
+				end
+			end
+		end
 		if PhysicalItems and PhysicalItems.GetAll then
 			local ok_pi, plist = pcall(PhysicalItems.GetAll)
 			if ok_pi and type(plist) == "table" then
@@ -9579,6 +9717,7 @@ local function nearest_pickup(hero, radius, opts)
 						run.pickup_skip[idx] = true
 					else
 						local kind, desc = plates.classify_pickup(e)
+						if rec.rune then kind = "rune" end
 						-- One-time debug inspect of unknown pickup models so we can expand classify_pickup if needed
 						if kind == "other" and ui.debug and ui.debug:Get() then
 							run.pickup_seen_dbg = run.pickup_seen_dbg or {}
@@ -9626,6 +9765,7 @@ local function nearest_pickup(hero, radius, opts)
 									or (kind == "affix" and -220)
 									or (kind == "tome" and -200)
 									or (kind == "hp" and hp < 0.48 and -520)
+									or (kind == "rune" and -300)
 									or 0
 							end
 							local sc = d + bonus
@@ -9695,7 +9835,13 @@ function plates.approach_pickup(hero, e, info, max_walk_s)
 	end
 
 	set_task("pickup")
-	if is_phys and d <= 260 then
+	if kind == "rune" and d <= 400 then
+		-- a rune isn't picked up by walking over it: it takes the pickup order
+		if t >= (pw.clicked or 0) then
+			pw.clicked = t + 0.45
+			order(ORDER.DOTA_UNIT_ORDER_PICKUP_RUNE or 13, e)
+		end
+	elseif is_phys and d <= 260 then
 		if t >= (pw.clicked or 0) then
 			pw.clicked = t + 0.45
 			if ORDER.DOTA_UNIT_ORDER_PICKUP_ITEM then
@@ -12881,7 +13027,7 @@ end
 -- wheel) until they landed. Not in minigames that move the hero themselves, and inside Cogliacci's
 -- spotlight only to ground that is still in it.
 function spot.escape(hero)
-	if not ui.fight:Get() or NPC.IsStunned(hero) then return false end
+	if not ui.fight:Get() or not ui.hazard_dodge:Get() or NPC.IsStunned(hero) then return false end
 	local enc = run.encounter or ""
 	if run.task == "sideshow" or enc == "bonus_tight_rope" or enc == "bonus_rolling_globe" then return false end
 	local pos = Entity.GetAbsOrigin(hero)
@@ -15792,7 +15938,7 @@ end
 function sready.update_peers(hero, t, opts)
 	local peers, ready_peers, still_peers = {}, {}, {}
 	for _, u in ipairs(__world.npcs()) do
-		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) then
+		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) and not fight.is_double(u) then
 			local idx = Entity.GetIndex(u)
 			local p = Entity.GetAbsOrigin(u)
 			local is_r = sready.has_ready_mod(u, opts)
@@ -17024,7 +17170,7 @@ function sready.mount_allies(hero, opts)
 	local seen, out = {}, {}
 	local function add_hero(u)
 		if not u or u == hero or not Entity.IsAlive(u) or Entity.GetTeamNum(u) ~= team then return end
-		if not NPC.IsHero(u) or NPC.IsIllusion(u) then return end
+		if not NPC.IsHero(u) or NPC.IsIllusion(u) or fight.is_double(u) then return end
 		local idx = Entity.GetIndex(u)
 		if seen[idx] then return end
 		seen[idx] = true
@@ -18705,7 +18851,7 @@ local function sideshow_step(hero, forced_kind)
 		if bs.hp_snap[my_idx] == nil or my_hp > bs.hp_snap[my_idx] then bs.hp_snap[my_idx] = my_hp end
 		if t_in >= 2.5 and (bs.hp_snap[my_idx] - my_hp) >= 0.10 then dmg_n = dmg_n + 1 end
 		for _, u in ipairs(__world.npcs()) do
-			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not Entity.IsDormant(u) then
+			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not fight.is_double(u) and not Entity.IsDormant(u) then
 				local uid = Entity.GetIndex(u)
 				if not Entity.IsAlive(u) then
 					if t_in >= 2.0 and bs.alive_snap[uid] then any_dead = true end
@@ -20394,6 +20540,8 @@ local function think(hero)
 		run.was_dead, run.revived, run.revive_cast, run.revive_step, run.revive_done_at = false, now(), nil, 0, nil
 	end
 	if ui.level:Get() and level_up(hero) then return end
+	-- Arc Warden's double fights next to us
+	if ui.fight:Get() and not run.in_airlock then pcall(fight.double_step, hero, TAG, ext.enabled()) end
 	if fight.busy(hero) then return end
 	if ui.fight:Get() and fight.recall_chakram(hero, TAG, ext.enabled()) then
 		log("recall chakram")

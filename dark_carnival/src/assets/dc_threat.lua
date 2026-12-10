@@ -311,6 +311,11 @@ local NOT_HAZARD = {
 	modifier_item_dark_carnival_relic_deploy_turrets_drop = true,
 	modifier_dark_carnival_broodmother_web = true, -- her web: radius 0, slows, no damage
 }
+-- enemy units that are themselves the danger, by a piece of the unit name -> radius around them:
+-- Cogliacci's bouncing balls hit for 1000-1200 within 130-200 of the hero (beta 12 log)
+local HAZARD_UNITS = {
+	bounce_ball = 200,
+}
 local hazards, hazards_gen = {}, -1
 local reported = {}
 local radius_cache = {} -- ability name -> radius read from it
@@ -414,6 +419,10 @@ local function rebuild_hazards()
 					end
 				end
 			else
+				local un = NPC.GetUnitName(npc) or ""
+				for piece, r in pairs(HAZARD_UNITS) do
+					if un:find(piece, 1, true) then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+				end
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)
 					if ab and Ability.IsInAbilityPhase(ab) then
@@ -477,7 +486,13 @@ function T.surroundings(x, y, r)
 			local d = dist(p.x, p.y, x, y)
 			if d <= r then
 				local e = {name = (NPC.GetUnitName(npc) or "?"):gsub("^npc_dota_", ""), d = math.floor(d)}
-				if e.name == "thinker" then
+				if e.name == "" then
+					-- nameless: what Cogliacci's wheel hits with is one of these; its class and modifiers tell it
+					e.class = Entity.GetClassName(npc)
+					local mods = {}
+					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
+					e.mods = table.concat(mods, ",")
+				elseif e.name == "thinker" then
 					local mods = {}
 					for _, m in ipairs(NPC.GetModifiers(npc) or {}) do mods[#mods + 1] = Modifier.GetName(m) end
 					e.mods = table.concat(mods, ",")

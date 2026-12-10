@@ -840,7 +840,7 @@ end
 function sready.update_peers(hero, t, opts)
 	local peers, ready_peers, still_peers = {}, {}, {}
 	for _, u in ipairs(__world.npcs()) do
-		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) then
+		if u ~= hero and Entity.IsAlive(u) and NPC.IsHero(u) and not NPC.IsIllusion(u) and not fight.is_double(u) then
 			local idx = Entity.GetIndex(u)
 			local p = Entity.GetAbsOrigin(u)
 			local is_r = sready.has_ready_mod(u, opts)
@@ -2072,7 +2072,7 @@ function sready.mount_allies(hero, opts)
 	local seen, out = {}, {}
 	local function add_hero(u)
 		if not u or u == hero or not Entity.IsAlive(u) or Entity.GetTeamNum(u) ~= team then return end
-		if not NPC.IsHero(u) or NPC.IsIllusion(u) then return end
+		if not NPC.IsHero(u) or NPC.IsIllusion(u) or fight.is_double(u) then return end
 		local idx = Entity.GetIndex(u)
 		if seen[idx] then return end
 		seen[idx] = true
@@ -3753,7 +3753,7 @@ local function sideshow_step(hero, forced_kind)
 		if bs.hp_snap[my_idx] == nil or my_hp > bs.hp_snap[my_idx] then bs.hp_snap[my_idx] = my_hp end
 		if t_in >= 2.5 and (bs.hp_snap[my_idx] - my_hp) >= 0.10 then dmg_n = dmg_n + 1 end
 		for _, u in ipairs(__world.npcs()) do
-			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not Entity.IsDormant(u) then
+			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not fight.is_double(u) and not Entity.IsDormant(u) then
 				local uid = Entity.GetIndex(u)
 				if not Entity.IsAlive(u) then
 					if t_in >= 2.0 and bs.alive_snap[uid] then any_dead = true end

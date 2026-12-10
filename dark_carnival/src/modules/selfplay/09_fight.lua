@@ -1034,7 +1034,7 @@ end
 -- wheel) until they landed. Not in minigames that move the hero themselves, and inside Cogliacci's
 -- spotlight only to ground that is still in it.
 function spot.escape(hero)
-	if not ui.fight:Get() or NPC.IsStunned(hero) then return false end
+	if not ui.fight:Get() or not ui.hazard_dodge:Get() or NPC.IsStunned(hero) then return false end
 	local enc = run.encounter or ""
 	if run.task == "sideshow" or enc == "bonus_tight_rope" or enc == "bonus_rolling_globe" then return false end
 	local pos = Entity.GetAbsOrigin(hero)

@@ -268,7 +268,7 @@ function fight.enemies(hero, center, radius)
 	local list = NPCs.InRadius(center, radius, Entity.GetTeamNum(hero), Enum.TeamType.TEAM_ENEMY, true, true) or {}
 	if fight.brawl then
 		for _, npc in ipairs(NPCs.InRadius(center, radius, Entity.GetTeamNum(hero), Enum.TeamType.TEAM_FRIEND, true, true) or {}) do
-			if npc ~= hero and NPC.IsHero(npc) and not NPC.IsIllusion(npc) then list[#list + 1] = npc end
+			if npc ~= hero and NPC.IsHero(npc) and not NPC.IsIllusion(npc) and not fight.is_double(npc) then list[#list + 1] = npc end
 		end
 	end
 	for _, npc in ipairs(list) do
@@ -392,6 +392,18 @@ function fight.spell_info(ability)
 	if ability_name:find("ion_shell", 1, true) or ability_name:find("bristling_shield", 1, true) then
 		-- Dark Seer's shell («щиток»): a carrier buff; it wants a DURABLE FRIENDLY BODY, never a creep.
 		info.kind = "shell"
+		return info
+	end
+	if ability_name:find("arc_warden_tempest_double", 1, true) or ability_name:find("arc_warden_summon_runes", 1, true) then
+		-- Arc Warden's double and Runic Infusion's runes come out next to us: we fight beside the
+		-- double and walk over the runes, so neither goes into the middle of the pack
+		info.kind = "summon"
+		info.flags = flags
+		return info
+	end
+	if ability_name:find("magnetic_field", 1, true) then
+		-- Arc Warden's Magnetic Field: a dome to stand in, not a circle to drop on the creeps
+		info.kind = "dome"
 		return info
 	end
 	if is_save(Ability.GetName(ability)) then
@@ -759,7 +771,9 @@ local function issued(ability, kind, hits, target)
 		report_cast(ability, kind, hits)
 		return
 	end
-	local caster = Heroes.GetLocal()
+	-- the double's spells are checked against the double's mana
+	local ok_o, owner = pcall(Ability.GetOwner, ability)
+	local caster = ok_o and owner or Heroes.GetLocal()
 	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
 		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE,
 		charges = charges_of(ability), caster = caster, mana = caster and NPC.GetMana(caster) or nil,
@@ -967,6 +981,30 @@ function fight.cast_spell(ability, ctx)
 			shell_mem.ally[Entity.GetIndex(best)] = t
 			for k, v in pairs(shell_mem.ally) do if t - v > 30 then shell_mem.ally[k] = nil end end
 		end
+		return true
+	elseif info.kind == "summon" then
+		-- once a fight worth it is on: a boss, a pack, or us getting hurt
+		local near = fight.nearest(hx, hy, units)
+		if not near or dist(hx, hy, near.x, near.y) > math.max(fighting_range(ctx), 800) then return false end
+		if not (ctx.big or #units >= 3 or ctx.hp < 0.6) then return false end
+		if has(info.flags, B_UNIT) then
+			Ability.CastTarget(ability, hero, false, ctx.push == true, true, ctx.tag)
+			mark(ability)
+		elseif has(info.flags, B_POINT) then
+			cast_point(ability, hx, hy, ctx)
+		else
+			Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
+			mark(ability)
+		end
+		issued(ability, "summon", #units)
+		return true
+	elseif info.kind == "dome" then
+		-- under our own feet once the fight is on, so we fight from inside it
+		local near = fight.nearest(hx, hy, units)
+		local reach = math.max(fighting_range(ctx), 700)
+		if not near or dist(hx, hy, near.x, near.y) > reach then return false end
+		if not (ctx.big or #units >= 2 or ctx.hp < 0.65) then return false end
+		cast_point(ability, hx, hy, ctx)
 		return true
 	elseif info.kind == "toggle" then
 		if Ability.GetToggleState(ability) then return false end
@@ -2231,6 +2269,72 @@ function fight.hero_spells(hero)
 	return out
 end
 
+
+-- Arc Warden's Tempest Double: our clone, a hero of our own we have to give orders to, or it
+-- stands where it appeared. It hits what is nearest the hero, casts its own spells, and keeps up.
+local double_mem = {next = 0}
+
+-- a Tempest Double (ours or a teammate's): a hero to give orders to, not a teammate to wait for
+---@param npc userdata
+---@return boolean
+function fight.is_double(npc)
+	if not (NPC.GetUnitName(npc) or ""):find("arc_warden", 1, true) then return false end
+	for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
+		if (Modifier.GetName(m) or ""):find("tempest", 1, true) then return true end
+	end
+	return false
+end
+
+local function find_double(hero)
+	local name, team = NPC.GetUnitName(hero), Entity.GetTeamNum(hero)
+	for _, h in ipairs(Heroes.GetAll() or {}) do
+		if h ~= hero and Entity.IsAlive(h) and Entity.GetTeamNum(h) == team and NPC.GetUnitName(h) == name
+			and fight.is_double(h) then
+			return h
+		end
+	end
+	return nil
+end
+
+---@param hero userdata
+---@param tag string
+---@param push boolean|nil
+function fight.double_step(hero, tag, push)
+	local t = GameRules.GetGameTime()
+	if t < double_mem.next and t > double_mem.next - 5 then return end
+	double_mem.next = t + 0.35
+	if not NPC.GetUnitName(hero):find("arc_warden", 1, true) then return end
+	local double = find_double(hero)
+	if not double then return end
+	local player = Players.GetLocal()
+	local issuer = Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY
+	local hp, dp = Entity.GetAbsOrigin(hero), Entity.GetAbsOrigin(double)
+	local units = fight.enemies(double, hp, 900)
+	if #units > 0 and not NPC.IsStunned(double) then
+		local ctx = fight.context(double, units, nil, tag, push)
+		ctx.caster = true
+		for _, ab in ipairs(fight.hero_spells(double)) do
+			-- not its own ult: a double can't make another
+			if not (Ability.GetName(ab) or ""):find("tempest_double", 1, true) and fight.cast_spell(ab, ctx) then return end
+		end
+		-- its copies of our items too (Mjollnir, Hurricane, ...), nothing that spends charges we own
+		for _, it in ipairs(fight.items_in_order(double, function(_, spec) return spec.role ~= "heal" and spec.role ~= "midas" end)) do
+			if fight.use_item(it, ctx) then return end
+		end
+		local near = fight.nearest(dp.x, dp.y, units)
+		if near and double_mem.target ~= near.npc or t - (double_mem.attack_at or 0) > 2 then
+			double_mem.target, double_mem.attack_at = near and near.npc, t
+			if near then
+				Player.PrepareUnitOrders(player, Enum.UnitOrder.DOTA_UNIT_ORDER_ATTACK_TARGET, near.npc, Vector(0, 0, 0), nil,
+					issuer, double, false, false, push == true, true, tag)
+			end
+		end
+	elseif dist(hp.x, hp.y, dp.x, dp.y) > 450 then
+		double_mem.target = nil
+		Player.PrepareUnitOrders(player, Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, hp, nil,
+			issuer, double, false, false, push == true, true, tag)
+	end
+end
 
 -- Calls a chakram we threw back once nothing is left under it, once we have walked off from it,
 -- or when mana is running out. One the player threw by hand is left alone.

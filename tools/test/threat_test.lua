@@ -173,6 +173,13 @@ check("escape: the nearest ring that has one", ex and math.sqrt((ex - 1000) ^ 2 
 check("escape: nothing when already safe", threat.escape({}, 3000, 3000) == nil)
 check("escape: honours veto", threat.escape({}, 1000, 0, function() return false end) == nil)
 
+-- Cogliacci's bouncing ball is a zone around itself
+local ball = unit({name = "npc_dota_cogliacci_bounce_ball", x = -800, y = 900})
+__world.gen = __world.gen + 1
+check("bounce ball: a zone around it", threat.hazard_at(-650, 900) == 1 and threat.hazard_at(-500, 900) == 0)
+ball.x = 90000
+__world.gen = __world.gen + 1
+
 -- what stood around a big hit: nearest first, thinkers with their modifiers
 local around = threat.surroundings(1000, 100, 900)
 check("surroundings: thinkers within reach, nearest first", #around >= 1 and around[1].d == 100
@@ -333,6 +340,65 @@ fight.hero_spells = function() return {H} end
 local sab, srad, skind = fight.stack_spell(HERO)
 check("stack_spell returns the ready ult", sab == H and srad == 300 and skind == "around", tostring(skind))
 fight.hero_spells = saved
+
+-- Arc Warden's Magnetic Field: under the hero once the fight is on, never on the creeps
+GAME_TIME = 8000
+local DOME = new_ult(16, 0, 900)
+DOME.name, DOME.ult = "arc_warden_magnetic_field_dc", false
+check("dome: its own kind", fight.spell_info(DOME).kind == "dome", fight.spell_info(DOME).kind)
+casts = {}
+local far_pack = {heavy(500, 0), heavy(540, 30), heavy(520, -40)}
+check("dome: cast in a fight", fight.cast_spell(DOME, ctx_for(far_pack)) == true)
+check("dome: under the hero, not on the pack", casts[1] and casts[1].p and casts[1].p.x == 0 and casts[1].p.y == 0,
+	casts[1] and casts[1].p and casts[1].p.x)
+GAME_TIME = 8100
+local DOME2 = new_ult(16, 0, 900)
+DOME2.name, DOME2.ult = "arc_warden_magnetic_field_dc", false
+check("dome: not with nobody near", fight.cast_spell(DOME2, ctx_for({heavy(2500, 0), heavy(2600, 0)})) == false)
+
+-- Arc Warden's Runic Infusion / Tempest Double: next to the hero once a fight is on
+GAME_TIME = 8200
+local RUNES = new_ult(16, 0, 900)
+RUNES.name, RUNES.ult = "arc_warden_summon_runes_dc", false
+check("summon: its own kind", fight.spell_info(RUNES).kind == "summon")
+casts = {}
+check("summon: cast with a pack near", fight.cast_spell(RUNES, ctx_for(far_pack)) == true)
+check("summon: at the hero", casts[1] and casts[1].p and casts[1].p.x == 0 and casts[1].p.y == 0)
+GAME_TIME = 8300
+local RUNES2 = new_ult(16, 0, 900)
+RUNES2.name, RUNES2.ult = "arc_warden_summon_runes_dc", false
+check("summon: not for one creep at full health", fight.cast_spell(RUNES2, ctx_for({heavy(300, 0)})) == false)
+
+-- the double: told apart from a teammate, sent at what is near the hero, called back when idle
+do
+	local saved_mods, saved_radius, saved_name = NPC.GetModifiers, NPCs.InRadius, HERO.name
+	NPC.GetModifiers = function(e) return e.mods or {} end
+	local double = unit({name = "npc_dota_hero_arc_warden", team = 2, x = 100, y = 0, hero = true,
+		mods = {{name = "modifier_arc_warden_tempest_double"}}})
+	local mate = unit({name = "npc_dota_hero_arc_warden", team = 2, x = 5000, y = 0, hero = true})
+	check("double: a double", fight.is_double(double) == true)
+	check("double: a teammate Arc is not", fight.is_double(mate) == false)
+	HERO.name = "npc_dota_hero_arc_warden"
+	local foe = unit({name = "npc_creep", team = 3, x = 400, y = 0})
+	local around = {foe}
+	NPCs.InRadius = function() return around end
+	NPC.IsStunned = function() return false end
+	NPC.GetItemByIndex = function() return nil end
+	local orders = {}
+	Player.PrepareUnitOrders = function(_, kind, target, pos, _, _, npc) orders[#orders + 1] = {kind = kind, target = target, pos = pos, npc = npc} end
+	GAME_TIME = 9000
+	fight.double_step(HERO, "t", false)
+	check("double: attacks the enemy near the hero", orders[1] and orders[1].npc == double and orders[1].target == foe,
+		orders[1] and orders[1].target and orders[1].target.name)
+	around = {}
+	double.x = 1500
+	orders = {}
+	GAME_TIME = 9001
+	fight.double_step(HERO, "t", false)
+	check("double: comes back when nothing is near", orders[1] and orders[1].npc == double and orders[1].pos and orders[1].pos.x == 0)
+	double.x, mate.x, foe.x = 90000, 90000, 90000
+	NPC.GetModifiers, NPCs.InRadius, HERO.name = saved_mods, saved_radius, saved_name
+end
 
 -- ---------- Venomancer's plague: 10 caught or the boss ----------
 fight.hero_spells = saved
