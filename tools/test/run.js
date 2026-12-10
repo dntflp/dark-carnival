@@ -65,7 +65,7 @@ step("load", () => {
 });
 
 const assets = bundle.slice(0, bundle.indexOf("\nlocal __modules = {}\n"));
-for (const t of ["threat_test.lua", "updater_test.lua"]) {
+for (const t of ["threat_test.lua", "updater_test.lua", "runlog_test.lua"]) {
   step(t, () => {
     const L = vm();
     exec(L, assets + "\n" + here(t), "@" + t);

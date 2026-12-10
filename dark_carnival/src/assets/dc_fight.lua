@@ -708,6 +708,12 @@ fight.STACK = {
 }
 local stack_hold = {} -- ability entindex -> {since, last}
 
+-- set by self-play's run log: called for every ultimate / long-cooldown AoE that goes out
+fight.on_cast = nil
+local function report_cast(ability, kind, hits)
+	if fight.on_cast and precious(ability) then pcall(fight.on_cast, Ability.GetName(ability), kind, hits) end
+end
+
 -- true: fire now; false: keep it for a tighter pack
 local function stack_ripe(ability, ctx, hits)
 	local S = fight.STACK
@@ -896,6 +902,7 @@ function fight.cast_spell(ability, ctx)
 		if not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
+		report_cast(ability, "around", hits)
 		return true
 	elseif info.kind == "unit" then
 		local u = fight.best_unit(hx, hy, units, math.max(range, 150), info.radius, ctx.focus, true)
@@ -923,6 +930,7 @@ function fight.cast_spell(ability, ctx)
 		if info.radius > 0 and not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastTarget(ability, u.npc, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
+		report_cast(ability, "unit", hits)
 		return true
 	elseif info.kind == "ground" then
 		local radius = math.max(info.radius, 150)
@@ -932,6 +940,7 @@ function fight.cast_spell(ability, ctx)
 		if not single_ok_spell(ability) and not spell_worth(ability, ctx, score, burn) then return false end
 		if single_ok_spell(ability) and not leaves_ult_mana(hero, ability, ctx) then return false end
 		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits) then return false end
+		report_cast(ability, "ground", hits)
 		return cast_point(ability, x, y, ctx)
 	elseif info.kind == "line" then
 		local x, y, score, hits = fight.best_line(hx, hy, units, info.width, info.length, info.speed, info.delay, ctx.focus)

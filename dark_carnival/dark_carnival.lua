@@ -2177,6 +2177,23 @@ function T.forget()
 	units, scores, hero_motion = {}, {}, {}
 end
 
+-- per model: average error over the unit types with enough checks, and for how many it is the best
+function T.report_data()
+	local out = {}
+	for _, m in ipairs(MODELS) do
+		local sum, n, picked = 0, 0, 0
+		for class, c in pairs(scores) do
+			local s = c[m]
+			if s and s.n >= T.CFG.min_samples then
+				sum, n = sum + s.err, n + 1
+				if best_model(class) == m then picked = picked + 1 end
+			end
+		end
+		out[m] = {err = n > 0 and math.floor(sum / n + 0.5) or nil, types = n, best = picked}
+	end
+	return out
+end
+
 -- one line per model: average error over every unit type that has enough checks
 ---@return string
 function T.report()
@@ -3115,6 +3132,12 @@ fight.STACK = {
 }
 local stack_hold = {} -- ability entindex -> {since, last}
 
+-- set by self-play's run log: called for every ultimate / long-cooldown AoE that goes out
+fight.on_cast = nil
+local function report_cast(ability, kind, hits)
+	if fight.on_cast and precious(ability) then pcall(fight.on_cast, Ability.GetName(ability), kind, hits) end
+end
+
 -- true: fire now; false: keep it for a tighter pack
 local function stack_ripe(ability, ctx, hits)
 	local S = fight.STACK
@@ -3303,6 +3326,7 @@ function fight.cast_spell(ability, ctx)
 		if not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
+		report_cast(ability, "around", hits)
 		return true
 	elseif info.kind == "unit" then
 		local u = fight.best_unit(hx, hy, units, math.max(range, 150), info.radius, ctx.focus, true)
@@ -3330,6 +3354,7 @@ function fight.cast_spell(ability, ctx)
 		if info.radius > 0 and not stack_ripe(ability, ctx, hits) then return false end
 		Ability.CastTarget(ability, u.npc, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
+		report_cast(ability, "unit", hits)
 		return true
 	elseif info.kind == "ground" then
 		local radius = math.max(info.radius, 150)
@@ -3339,6 +3364,7 @@ function fight.cast_spell(ability, ctx)
 		if not single_ok_spell(ability) and not spell_worth(ability, ctx, score, burn) then return false end
 		if single_ok_spell(ability) and not leaves_ult_mana(hero, ability, ctx) then return false end
 		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits) then return false end
+		report_cast(ability, "ground", hits)
 		return cast_point(ability, x, y, ctx)
 	elseif info.kind == "line" then
 		local x, y, score, hits = fight.best_line(hx, hy, units, info.width, info.length, info.speed, info.delay, ctx.focus)
@@ -5601,6 +5627,276 @@ end
 return M
 end
 
+__loaders["assets.dc_runlog"] = function()
+-- Run log: one JSONL file per match next to the stats cache (assets\data\dc_run_*.jsonl), every line
+-- {"t": type, "gt": game time, ...}. Self-play and the build helper report what happens; the file is
+-- appended every FLUSH_EVERY seconds and closed at game end. The last KEEP_FILES files are kept.
+--
+-- Upload (optional): when assets\data\dc_runs_endpoint.txt holds a URL (e.g. http://192.168.2.51:8797)
+-- finished files are POSTed to <url>/runs (server/receiver.py), one at a time, retried later on
+-- network errors. No file, no upload. Logs carry the local hero and the run's events only: no Steam
+-- id, no player names; X-Install-Id is a random id made once per install.
+--
+-- Event types: match_start, stage, gate, harvest, stack, cast, death (with the black box: the last
+-- BOX_SECONDS of snapshots), stuck, flap, error, buy, npc_pick, prediction, match_end.
+local RL = {}
+
+local FLUSH_EVERY = 10
+local KEEP_FILES = 30
+local BOX_EVERY, BOX_SECONDS = 0.5, 10
+local RETRY_AFTER = 300
+local UPLOAD_TIMEOUT = 30
+local CONFIG = "dc_runlog"
+
+local dir = ((Engine and Engine.GetCheatDirectory and Engine.GetCheatDirectory()) or ""):gsub("[\\/]$", "") .. "\\assets\\data\\"
+RL.dir = dir
+
+--#region JSON
+-- small encoder: logs are written while playing, so no dependency on whichever JSON module is loaded
+local function escape(s)
+	return (s:gsub('[%c"\\]', function(c)
+		if c == '"' then return '\\"' end
+		if c == "\\" then return "\\\\" end
+		if c == "\n" then return "\\n" end
+		if c == "\r" then return "\\r" end
+		if c == "\t" then return "\\t" end
+		return string.format("\\u%04x", c:byte())
+	end))
+end
+
+local function encode(v, depth)
+	depth = depth or 0
+	local tv = type(v)
+	if tv == "string" then return '"' .. escape(v) .. '"' end
+	if tv == "number" then
+		if v ~= v or v == math.huge or v == -math.huge then return "null" end
+		if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%d", v) end
+		local s = string.format("%.4f", v):gsub("0+$", ""):gsub("%.$", ".0")
+		return s
+	end
+	if tv == "boolean" then return tostring(v) end
+	if tv ~= "table" or depth > 6 then return "null" end
+	local n = #v
+	if n > 0 then
+		local parts = {}
+		for i = 1, n do parts[i] = encode(v[i], depth + 1) end
+		return "[" .. table.concat(parts, ",") .. "]"
+	end
+	local keys = {}
+	for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+	table.sort(keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		local x = v[k]
+		if x == nil then x = v[tonumber(k)] end
+		parts[#parts + 1] = '"' .. escape(k) .. '":' .. encode(x, depth + 1)
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+RL.encode = encode
+--#endregion
+
+--#region Files
+local function list_get(key)
+	local out = {}
+	for name in (Config.ReadString(CONFIG, key, "") or ""):gmatch("[^\n]+") do out[#out + 1] = name end
+	return out
+end
+
+local function list_set(key, list)
+	Config.WriteString(CONFIG, key, table.concat(list, "\n"))
+end
+
+local function append(name, text)
+	local ok, f = pcall(io.open, dir .. name, "ab")
+	if not ok or not f then return false end
+	f:write(text)
+	f:close()
+	return true
+end
+
+local function read_all(name)
+	local ok, f = pcall(io.open, dir .. name, "rb")
+	if not ok or not f then return nil end
+	local t = f:read("a")
+	f:close()
+	return t
+end
+
+local function install_id()
+	local id = Config.ReadString(CONFIG, "install_id", "")
+	if not (id or ""):match("^[0-9a-f]+$") or #id ~= 16 then
+		math.randomseed(os.time() + math.floor((os.clock() % 1) * 1e6))
+		local h = {}
+		for i = 1, 16 do h[i] = string.format("%x", math.random(0, 15)) end
+		id = table.concat(h)
+		Config.WriteString(CONFIG, "install_id", id)
+	end
+	return id
+end
+--#endregion
+
+--#region Recording
+RL.enabled = function() return true end -- self-play points this at its menu switch
+local cur = nil -- {name, buf, flushed_at}
+local box, box_at = {}, -math.huge
+
+local function gt()
+	local ok, t = pcall(GameRules.GetGameTime)
+	return ok and type(t) == "number" and math.floor(t * 10 + 0.5) / 10 or 0
+end
+
+local function flush()
+	if cur and #cur.buf > 0 then
+		append(cur.name, table.concat(cur.buf))
+		cur.buf = {}
+	end
+	if cur then cur.flushed_at = os.clock() end
+end
+
+function RL.active()
+	return cur ~= nil
+end
+
+function RL.event(t, fields)
+	if not cur then return end
+	local ev = {t = t, gt = gt()}
+	for k, v in pairs(fields or {}) do ev[k] = v end
+	cur.buf[#cur.buf + 1] = encode(ev) .. "\n"
+	if t == "death" or t == "match_end" then flush() end
+end
+
+-- start a new match file (a running one is finished first)
+function RL.begin(meta)
+	if not RL.enabled() then return end
+	if cur then RL.finish({reason = "restarted"}) end
+	local ok_d, stamp = pcall(os.date, "%Y%m%d_%H%M%S")
+	stamp = ok_d and stamp or tostring(os.time())
+	local name = string.format("dc_run_%s_%04x.jsonl", stamp, math.random(0, 0xffff))
+	cur = {name = name, buf = {}, flushed_at = os.clock()}
+	box, box_at = {}, -math.huge
+	local files = list_get("files")
+	files[#files + 1] = name
+	while #files > KEEP_FILES do
+		local old = table.remove(files, 1)
+		pcall(os.remove, dir .. old)
+		local q = list_get("queue")
+		for i = #q, 1, -1 do if q[i] == old then table.remove(q, i) end end
+		list_set("queue", q)
+	end
+	list_set("files", files)
+	local m = {install = install_id()}
+	for k, v in pairs(meta or {}) do m[k] = v end
+	RL.event("match_start", m)
+end
+
+-- close the match file and queue it for upload
+function RL.finish(fields)
+	if not cur then return end
+	RL.event("match_end", fields)
+	flush()
+	local q = list_get("queue")
+	q[#q + 1] = cur.name
+	list_set("queue", q)
+	cur = nil
+end
+
+-- black box: a snapshot every BOX_EVERY seconds, the last BOX_SECONDS go into a death event
+function RL.snapshot(snap)
+	if not cur then return end
+	local t = gt()
+	if t - box_at < BOX_EVERY and t >= box_at then return end
+	box_at = t
+	snap.gt = t
+	box[#box + 1] = snap
+	while #box > BOX_SECONDS / BOX_EVERY do table.remove(box, 1) end
+end
+
+function RL.death(fields)
+	fields = fields or {}
+	fields.box = box
+	RL.event("death", fields)
+	box = {}
+end
+--#endregion
+
+--#region Upload
+RL.ui = nil -- {status = label widget}, set by self-play
+RL.status = nil
+local up = {busy_until = 0, next_try = 0}
+
+local function show(text)
+	RL.status = text
+	if RL.ui and RL.ui.status then pcall(RL.ui.status.ForceLocalization, RL.ui.status, text) end
+end
+
+function RL.endpoint()
+	local text = read_all("dc_runs_endpoint.txt")
+	local url = text and text:match("^%s*(https?://[%w%.%-:%[%]]+)/?%s*")
+	return url
+end
+
+-- POST one body; done(code) with the HTTP status (0 when nothing came back)
+local function post(url, body, done)
+	local headers = {["Content-Type"] = "application/x-ndjson", ["X-Install-Id"] = install_id()}
+	-- the body goes in both fields Umbrella builds have used for it
+	local opts = {timeout = 15, data = body, body = body, headers = headers}
+	local ok, sent = pcall(HTTP.Request, "POST", url .. "/runs", opts, function(res)
+		done(tonumber(res and res.code) or 0, res and res.response)
+	end, "dc_runlog")
+	if not ok or sent == false then done(0, ok and "not sent" or tostring(sent)) end
+end
+
+-- one queued file at a time: 201 -> done, 400/413 -> dropped (it will never pass), else retry later
+function RL.tick()
+	if cur and os.clock() - cur.flushed_at >= FLUSH_EVERY then flush() end
+	local now = os.clock()
+	if now < up.busy_until or now < up.next_try then return end
+	local q = list_get("queue")
+	if #q == 0 then return end
+	local url = RL.endpoint()
+	if not url then return end
+	local name = q[1]
+	local body = read_all(name)
+	if not body or body == "" then
+		table.remove(q, 1)
+		list_set("queue", q)
+		return
+	end
+	up.busy_until = now + UPLOAD_TIMEOUT
+	post(url, body, function(code)
+		up.busy_until = 0
+		local q2 = list_get("queue")
+		if code == 201 or code == 400 or code == 413 then
+			for i = #q2, 1, -1 do if q2[i] == name then table.remove(q2, i) end end
+			list_set("queue", q2)
+			show(code == 201 and string.format("sent %s (%d left)", name, #q2) or string.format("dropped %s: HTTP %d", name, code))
+		else
+			up.next_try = os.clock() + RETRY_AFTER
+			show(string.format("send failed (HTTP %s), retry in %d min", tostring(code), RETRY_AFTER // 60))
+		end
+	end)
+end
+
+-- the menu's test button: a tiny log straight to the endpoint, the answer goes to the status line
+function RL.probe()
+	local url = RL.endpoint()
+	if not url then
+		show("no " .. dir .. "dc_runs_endpoint.txt")
+		return
+	end
+	show("sending a test to " .. url .. " ...")
+	local body = encode({t = "probe", gt = gt(), install = install_id(), field = "data+body"}) .. "\n"
+	post(url, body, function(code, response)
+		show(string.format("test: HTTP %d %s", code, tostring(response or ""):sub(1, 60)))
+		if Log and Log.Write then Log.Write("[DarkCarnival runlog] " .. RL.status) end
+	end)
+end
+--#endregion
+
+return RL
+end
+
 local __modules = {}
 
 -- Each module loads on its own: one that fails (a missing dependency, a renamed API) is
@@ -5628,6 +5924,7 @@ local STATS = __require("assets.dc_stats")
 local PAGES = __require("assets.dc_menu")
 local shared = __require("assets.dc_shared")
 local threat = fight.threat
+local RUNLOG = __require("assets.dc_runlog")
 
 --#region Text
 local TEXT = {
@@ -5650,6 +5947,9 @@ local TEXT = {
 	spotlight = "Boss Spotlight", spotlight_tip = "Moves into Puppet King's safe ring when it spawns far away.",
 		boss_coins = "Boss Coins", boss_coins_tip = "Collects coins dropped during boss phases and after the kill.",
 		gather_phase = {pull = "pulling", collapse = "closing in"},
+		runlog = "Record Runs", runlog_tip = "Writes every match to assets\\data\\dc_run_*.jsonl (the last 30 are kept): stages, deaths with the last 10 s before them, packs, purchases, errors.\nIf assets\\data\\dc_runs_endpoint.txt holds an address (http://192.168.2.51:8797), finished matches are sent there.\nOnly your hero and what happened in the run; no Steam id or names.",
+		runlog_test = "Test Sending", runlog_test_tip = "Sends a tiny test log to the address in dc_runs_endpoint.txt and shows the answer below.",
+		runlog_idle = "Run logs: nothing sent yet",
 		stack = "Stack & Burst", stack_tip = "Saves the ultimate and other big AoE spells for a tight pack of creeps instead of the first few.\nPulls chasing melee creeps together (a short run, then a stop) and fires into the middle of the pack.\nBosses and enemy heroes still get the spell right away.",
 		harvest = "Clear Before Exit", harvest_tip = "When the exit opens, finishes off nearby mobs and picks up loot before heading backstage.\nLeaves right away on low HP, a big crowd, R'shan, or when the whole team is already waiting.",
 		harvest_time = "Clear Time Limit", harvest_time_tip = "Max seconds to spend clearing after the exit opens. 0 = rush out immediately (old behaviour).",
@@ -5705,6 +6005,9 @@ local TEXT = {
 	spotlight = "Прожектор босса", spotlight_tip = "Заводит героя в безопасный круг Короля кукол, если он далеко.",
 		boss_coins = "Монеты с босса", boss_coins_tip = "Собирает монеты на фазах босса и сразу после его убийства.",
 		gather_phase = {pull = "отбег", collapse = "сбор"},
+		runlog = "Запись забегов", runlog_tip = "Пишет каждый матч в assets\\data\\dc_run_*.jsonl (хранятся последние 30): этапы, смерти с последними 10 с перед ними, стаки, покупки, ошибки.\nЕсли в assets\\data\\dc_runs_endpoint.txt указан адрес (http://192.168.2.51:8797), законченные матчи отправляются туда.\nТолько твой герой и события забега, без SteamID и ников.",
+		runlog_test = "Тест отправки", runlog_test_tip = "Отправляет крошечный тестовый журнал на адрес из dc_runs_endpoint.txt и показывает ответ ниже.",
+		runlog_idle = "Журналы: пока ничего не отправлено",
 		stack = "Стак и ульт", stack_tip = "Бережёт ульт и другие большие AoE-скиллы для плотного стака крипов, а не для первых двух-трёх.\nСтягивает бегущих за героем милишников в кучу (короткий отбег, потом стоп) и бьёт в центр стака.\nПо боссам и героям скилл летит сразу, как раньше.",
 		harvest = "Дочищать перед выходом", harvest_tip = "Когда выход открылся, добивает мобов рядом и собирает лут, а потом идёт за кулисы.\nУходит сразу при низком HP, толпе, R'shan или если вся тима уже ждёт у выхода.",
 		harvest_time = "Лимит дочистки", harvest_time_tip = "Сколько максимум секунд дочищать после открытия выхода. 0 — бежать сразу (как раньше).",
@@ -5829,6 +6132,16 @@ do
 
 	local debug_g = group(PAGES.service, "Debug", S.grp_debug)
 	ui.debug = switch(debug_g, "Debug Log", false, "\u{f188}", S.debug, S.debug_tip)
+	ui.runlog = switch(debug_g, "Record Runs", true, "\u{f0c7}", S.runlog, S.runlog_tip)
+	ui.runlog_test = debug_g:Find("Test Sending") or debug_g:Button("Test Sending", function() end)
+	ui.runlog_test:SetCallback(function() RUNLOG.probe() end)
+	ui.runlog_test:Icon("\u{f1d8}")
+	ui.runlog_test:ForceLocalization(S.runlog_test)
+	ui.runlog_test:ToolTip(S.runlog_test_tip)
+	ui.runlog_status = debug_g:Find("Run Log Status") or debug_g:Label("Run Log Status")
+	pcall(function() ui.runlog_status:ForceLocalization(S.runlog_idle) end)
+	RUNLOG.enabled = function() return ui.runlog:Get() end
+	RUNLOG.ui = {status = ui.runlog_status}
 end
 
 local font = Render.LoadFont("Inter", Enum.FontCreate.FONTFLAG_ANTIALIAS, 600)
@@ -6013,6 +6326,7 @@ local function task_commit()
 		end
 		if COMBAT_TASKS[a] and COMBAT_TASKS[b] then return end
 		run.flap_logged_at = t_now + 5
+		RUNLOG.event("flap", {a = a, b = b})
 		log(string.format("task flapping: %s <-> %s (%d switches in %.1fs)", tostring(a), tostring(b), FLAP_COUNT, t_now - first.at))
 	end
 end
@@ -7135,7 +7449,10 @@ end
 local gate = {}
 
 function gate.open(why, from_event)
-	if not run.backstage_open then log("gate open:", why) end
+	if not run.backstage_open then
+		log("gate open:", why)
+		RUNLOG.event("gate", {why = why})
+	end
 	run.backstage_open = true
 	if from_event then run.backstage_event = true end
 end
@@ -7163,6 +7480,7 @@ function gate.reset(why, full)
 		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
 	end
 	log("gate reset:", why, full and "(full)" or "")
+	if full then RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num}) end
 end
 
 -- objective type -> done, straight from the stage list classes
@@ -10828,6 +11146,7 @@ local function handle_dialog(hero)
 	end
 	if pick and pick >= 0 and t - d.opened > 0.45 then
 		log("pick", pick, d.npc)
+		RUNLOG.event("npc_pick", {npc = d.npc, pick = pick})
 		net.pick_option(pick, d.entindex)
 		d.picked = t
 		run.talked[d.entindex] = ((safe_only or is_tuner) and pick == 0) and "dismiss" or true
@@ -10857,7 +11176,14 @@ local fight_step, sustain
 -- the threat model fills shared.danger_at (nothing else in this script does) and reports enemy
 -- thinkers it doesn't know yet, so they can be registered as hazards
 threat.install()
-threat.on_unknown = function(modifier_name) log("threat: unknown enemy thinker", modifier_name) end
+threat.on_unknown = function(modifier_name)
+	log("threat: unknown enemy thinker", modifier_name)
+	RUNLOG.event("thinker", {modifier = modifier_name})
+end
+-- every ultimate / long-cooldown AoE that goes out, with how many it caught
+fight.on_cast = function(name, kind, hits)
+	RUNLOG.event("cast", {spell = name, kind = kind, hits = hits, enc = run.encounter})
+end
 fight.STACK.hold_max = TUNE.stack.cast_hold_max
 
 -- How much the hero can stand in at once (in enemy weight: creep 1, boss 3, hero 4). Grows with
@@ -11782,12 +12108,16 @@ local function stack_step(hero, units, hp, exit_rush)
 	-- no ready spell (or it just went out): nothing to gather for
 	local ab, radius = fight.stack_spell(hero)
 	if not ab then
-		if g then log("stack: done", string.format("%.1fs", t - g.started)) end
+		if g then
+			log("stack: done", string.format("%.1fs", t - g.started))
+			RUNLOG.event("stack", {phase = "done", s = t - g.started})
+		end
 		run.gather = nil
 		return false
 	end
 	if g and t > g.until_t then
 		log("stack: gave up, the pack did not form")
+		RUNLOG.event("stack", {phase = "gave_up"})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end
@@ -11796,6 +12126,7 @@ local function stack_step(hero, units, hp, exit_rush)
 	-- taking a beating or standing in a telegraph mid-gather: drop it, normal fighting/dodging takes over
 	if g and (hp < G.hp_abort or (shared.danger_at and shared.danger_at(hx, hy) > 0)) then
 		log("stack: aborted", string.format("hp %.0f%%", hp * 100))
+		RUNLOG.event("stack", {phase = "aborted", hp = hp})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end
@@ -11832,6 +12163,7 @@ local function stack_step(hero, units, hp, exit_rush)
 			until_t = t + G.pull_time + G.collapse_time + 0.5}
 		run.gather = g
 		log("stack: pulling", total, "units for", Ability.GetName(ab))
+		RUNLOG.event("stack", {phase = "pull", units = total, spell = Ability.GetName(ab)})
 	end
 	if g.phase == "pull" then
 		if t - g.since < G.pull_time and fight.dist(hx, hy, g.x, g.y) > 60 then
@@ -18264,6 +18596,7 @@ function sready.post_gate_harvest(hero, pos, exit_goal)
 	local function done(why)
 		h.over = true
 		log("harvest over:", why, string.format("%.1fs", t - h.since))
+		RUNLOG.event("harvest", {why = why, s = t - h.since, enc = run.encounter})
 		return false
 	end
 	local cap = ui.harvest_time and ui.harvest_time:Get() or 0
@@ -19322,6 +19655,8 @@ end
 -- Called both in-game AND on the main menu (unlike OnUpdate which only runs inside a match!)
 function selfplay.OnUpdateEx()
 	ext.tick_session()
+	-- uploads also run on the main menu, where OnUpdate doesn't
+	RUNLOG.tick()
 end
 
 local function selfplay_on_update_body()
@@ -19349,6 +19684,27 @@ local function selfplay_on_update_body()
 	local hero = Heroes.GetLocal()
 	if not hero then return end
 	local t = now()
+	-- run log: open the match file once, snapshot the black box, catch the moment we die
+	if ui.runlog:Get() and not RUNLOG.active() then
+		run.team = Entity.GetTeamNum(hero)
+		RUNLOG.begin({hero = NPC.GetUnitName(hero), version = DC_VERSION, profile = ui.profile:Get(),
+			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil})
+	end
+	local alive = Entity.IsAlive(hero)
+	if RUNLOG.active() then
+		if alive and t >= (run.box_at or 0) then
+			run.box_at = t + 0.5
+			local hp_now = hp_frac(hero)
+			local p = Entity.GetAbsOrigin(hero)
+			RUNLOG.snapshot({hp = math.floor(hp_now * 100 + 0.5) / 100, mp = math.floor(plates.mana_frac(hero) * 100 + 0.5) / 100,
+				task = run.task, det = run.detail, x = math.floor(p.x), y = math.floor(p.y),
+				near = #fight.enemies(hero, p, 700), enc = run.encounter})
+		end
+		if run.was_alive and not alive then
+			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
+		end
+	end
+	run.was_alive = alive
 	-- Frame-accurate rhythm beat strummer for Largo (runs before 0.1s think throttle so beats hit within ±16ms!)
 	if Entity.IsAlive(hero) and not combo_held() and hero_key(hero):lower():find("largo", 1, true) ~= nil and fight.largo_beat_tick then
 		fight.largo_beat_tick(hero, TAG, ext.enabled())
@@ -19493,6 +19849,7 @@ local function selfplay_on_update_body()
 				for i = math.max(1, #tl - 4), #tl do
 					trail[#trail + 1] = string.format("%s>%s(%.1fs)", tostring(tl[i].from), tostring(tl[i].to), tl[i].held)
 				end
+				RUNLOG.event("stuck", {task = run.task, s = task_age(), det = run.detail, enc = run.encounter, trail = trail})
 				Log.Write(string.format("[SelfPlay] Watchdog: сброс застревания (task=%s %.1fs, detail=%s, airlock=%s, enc=%s) путь: %s",
 					tostring(run.task), task_age(), tostring(run.detail), tostring(run.in_airlock), tostring(run.encounter),
 					table.concat(trail, " ")))
@@ -19514,6 +19871,7 @@ local function selfplay_on_update_body()
 		run.threat_report_at = t + 60
 		threat.forget_stale()
 		log(threat.report())
+		RUNLOG.event("prediction", threat.report_data())
 	end
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
@@ -19522,6 +19880,7 @@ end
 function selfplay.OnUpdate()
 	local profile = ui.profile:Get()
 	if profile ~= run.profile then apply_profile(profile) end
+	RUNLOG.tick()
 	local ok, err = pcall(selfplay_on_update_body)
 	-- whatever the tick ended on is the state (the body has many early returns)
 	task_commit()
@@ -19538,6 +19897,7 @@ function selfplay.OnUpdate()
 		local t = os.clock()
 		if t - e.at >= 10 then
 			Log.Write(string.format("[SelfPlay] OnUpdate error (x%d): %s", e.n, key))
+			RUNLOG.event("error", {msg = key, n = e.n})
 			e.at, e.n = t, 0
 		end
 	end
@@ -19657,6 +20017,11 @@ function selfplay.OnGameEnd()
 	ext.reset()
 	ext.release_camera()
 	fight.forget()
+	if RUNLOG.active() then
+		local ok_w, winner = pcall(GameRules.GetGameWinner)
+		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
+	end
+	run.team, run.was_alive, run.box_at = nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil
@@ -20814,6 +21179,7 @@ local protobuf = __require("protobuf")
 local JSON = __require("assets.JSON")
 local PAGES = __require("assets.dc_menu")
 local STATS = __require("assets.dc_stats")
+local RUNLOG = __require("assets.dc_runlog")
 
 --#region Text
 local TEXT = {
@@ -29278,6 +29644,8 @@ local function auto_buy()
 			Log.Write(string.format("[Build] Куплено %s за %d (осталось %d%s)",
 				buyer.last_part_name or buyer.key or "?", math.floor(spent), math.floor(money),
 				buyer.active and buyer.active.partial and ", часть" or ""))
+			RUNLOG.event("buy", {item = buyer.last_part_name or buyer.key, spent = math.floor(spent), gold = math.floor(money),
+				partial = buyer.active and buyer.active.partial or nil})
 			buyer.misses, buyer.way = 0, 1
 			buyer.gold = nil
 			if bought_life then

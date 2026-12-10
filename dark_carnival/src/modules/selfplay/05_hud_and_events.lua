@@ -20,7 +20,10 @@ end
 local gate = {}
 
 function gate.open(why, from_event)
-	if not run.backstage_open then log("gate open:", why) end
+	if not run.backstage_open then
+		log("gate open:", why)
+		RUNLOG.event("gate", {why = why})
+	end
 	run.backstage_open = true
 	if from_event then run.backstage_event = true end
 end
@@ -48,6 +51,7 @@ function gate.reset(why, full)
 		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
 	end
 	log("gate reset:", why, full and "(full)" or "")
+	if full then RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num}) end
 end
 
 -- objective type -> done, straight from the stage list classes

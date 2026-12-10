@@ -248,6 +248,28 @@ selfplay.OnGameEnd()
 check("OnGameEnd clears new timers", run.gather_next == nil and run.task_log == nil and run.threat_report_at == nil)
 check("task_age never negative", (function() run.task_since = GAME_TIME + 50 local a = task_age() run.task_since = nil return a == 0 end)())
 
+-- ---------- run log: game logic reports into the match file ----------
+RUNLOG.enabled = function() return true end
+RUNLOG.begin({hero = "test"})
+gate.reset("rl", true)
+gate.open("rl: test gate")
+new_stage()
+enemies, peers, rpeers, pickup = {}, {}, {}, nil
+H(); tick(1.3); H()
+run.gather, run.gather_next = nil, nil
+ui.stack.value = true
+have_ult = true
+stack_step(HERO, ring, 1.0, false)
+local rl_name
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do rl_name = l end
+RUNLOG.finish({})
+local rl_text = FS[RUNLOG.dir .. rl_name] or ""
+check("runlog: stage event", rl_text:find('"t":"stage"', 1, true) ~= nil)
+check("runlog: gate event with its cause", rl_text:find('"why":"rl: test gate"', 1, true) ~= nil)
+check("runlog: harvest event with its reason", rl_text:find('"t":"harvest"', 1, true) and rl_text:find('"why":"arena clear"', 1, true))
+check("runlog: stack pull event", rl_text:find('"phase":"pull"', 1, true) ~= nil)
+run.gather = nil
+
 -- ---------- profiles ----------
 check("profile: Balanced by default", ui.profile:Get() == 1)
 check("profile: Balanced fights carefully (old default)", DC_COMBAT.careful() == true)

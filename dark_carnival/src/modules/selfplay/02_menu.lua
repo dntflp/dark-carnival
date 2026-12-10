@@ -78,6 +78,16 @@ do
 
 	local debug_g = group(PAGES.service, "Debug", S.grp_debug)
 	ui.debug = switch(debug_g, "Debug Log", false, "\u{f188}", S.debug, S.debug_tip)
+	ui.runlog = switch(debug_g, "Record Runs", true, "\u{f0c7}", S.runlog, S.runlog_tip)
+	ui.runlog_test = debug_g:Find("Test Sending") or debug_g:Button("Test Sending", function() end)
+	ui.runlog_test:SetCallback(function() RUNLOG.probe() end)
+	ui.runlog_test:Icon("\u{f1d8}")
+	ui.runlog_test:ForceLocalization(S.runlog_test)
+	ui.runlog_test:ToolTip(S.runlog_test_tip)
+	ui.runlog_status = debug_g:Find("Run Log Status") or debug_g:Label("Run Log Status")
+	pcall(function() ui.runlog_status:ForceLocalization(S.runlog_idle) end)
+	RUNLOG.enabled = function() return ui.runlog:Get() end
+	RUNLOG.ui = {status = ui.runlog_status}
 end
 
 local font = Render.LoadFont("Inter", Enum.FontCreate.FONTFLAG_ANTIALIAS, 600)

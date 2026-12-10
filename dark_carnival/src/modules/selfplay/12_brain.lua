@@ -458,6 +458,7 @@ function sready.post_gate_harvest(hero, pos, exit_goal)
 	local function done(why)
 		h.over = true
 		log("harvest over:", why, string.format("%.1fs", t - h.since))
+		RUNLOG.event("harvest", {why = why, s = t - h.since, enc = run.encounter})
 		return false
 	end
 	local cap = ui.harvest_time and ui.harvest_time:Get() or 0
@@ -1516,6 +1517,8 @@ end
 -- Called both in-game AND on the main menu (unlike OnUpdate which only runs inside a match!)
 function selfplay.OnUpdateEx()
 	ext.tick_session()
+	-- uploads also run on the main menu, where OnUpdate doesn't
+	RUNLOG.tick()
 end
 
 local function selfplay_on_update_body()
@@ -1543,6 +1546,27 @@ local function selfplay_on_update_body()
 	local hero = Heroes.GetLocal()
 	if not hero then return end
 	local t = now()
+	-- run log: open the match file once, snapshot the black box, catch the moment we die
+	if ui.runlog:Get() and not RUNLOG.active() then
+		run.team = Entity.GetTeamNum(hero)
+		RUNLOG.begin({hero = NPC.GetUnitName(hero), version = DC_VERSION, profile = ui.profile:Get(),
+			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil})
+	end
+	local alive = Entity.IsAlive(hero)
+	if RUNLOG.active() then
+		if alive and t >= (run.box_at or 0) then
+			run.box_at = t + 0.5
+			local hp_now = hp_frac(hero)
+			local p = Entity.GetAbsOrigin(hero)
+			RUNLOG.snapshot({hp = math.floor(hp_now * 100 + 0.5) / 100, mp = math.floor(plates.mana_frac(hero) * 100 + 0.5) / 100,
+				task = run.task, det = run.detail, x = math.floor(p.x), y = math.floor(p.y),
+				near = #fight.enemies(hero, p, 700), enc = run.encounter})
+		end
+		if run.was_alive and not alive then
+			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
+		end
+	end
+	run.was_alive = alive
 	-- Frame-accurate rhythm beat strummer for Largo (runs before 0.1s think throttle so beats hit within ±16ms!)
 	if Entity.IsAlive(hero) and not combo_held() and hero_key(hero):lower():find("largo", 1, true) ~= nil and fight.largo_beat_tick then
 		fight.largo_beat_tick(hero, TAG, ext.enabled())
@@ -1687,6 +1711,7 @@ local function selfplay_on_update_body()
 				for i = math.max(1, #tl - 4), #tl do
 					trail[#trail + 1] = string.format("%s>%s(%.1fs)", tostring(tl[i].from), tostring(tl[i].to), tl[i].held)
 				end
+				RUNLOG.event("stuck", {task = run.task, s = task_age(), det = run.detail, enc = run.encounter, trail = trail})
 				Log.Write(string.format("[SelfPlay] Watchdog: сброс застревания (task=%s %.1fs, detail=%s, airlock=%s, enc=%s) путь: %s",
 					tostring(run.task), task_age(), tostring(run.detail), tostring(run.in_airlock), tostring(run.encounter),
 					table.concat(trail, " ")))
@@ -1708,6 +1733,7 @@ local function selfplay_on_update_body()
 		run.threat_report_at = t + 60
 		threat.forget_stale()
 		log(threat.report())
+		RUNLOG.event("prediction", threat.report_data())
 	end
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
@@ -1716,6 +1742,7 @@ end
 function selfplay.OnUpdate()
 	local profile = ui.profile:Get()
 	if profile ~= run.profile then apply_profile(profile) end
+	RUNLOG.tick()
 	local ok, err = pcall(selfplay_on_update_body)
 	-- whatever the tick ended on is the state (the body has many early returns)
 	task_commit()
@@ -1732,6 +1759,7 @@ function selfplay.OnUpdate()
 		local t = os.clock()
 		if t - e.at >= 10 then
 			Log.Write(string.format("[SelfPlay] OnUpdate error (x%d): %s", e.n, key))
+			RUNLOG.event("error", {msg = key, n = e.n})
 			e.at, e.n = t, 0
 		end
 	end
@@ -1851,6 +1879,11 @@ function selfplay.OnGameEnd()
 	ext.reset()
 	ext.release_camera()
 	fight.forget()
+	if RUNLOG.active() then
+		local ok_w, winner = pcall(GameRules.GetGameWinner)
+		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
+	end
+	run.team, run.was_alive, run.box_at = nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil

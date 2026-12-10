@@ -20,7 +20,7 @@ SRC = ROOT / "src"
 OUT = ROOT / "dark_carnival.lua"
 
 # load order matters: assets before the modules that __require them, modules in callback order
-ASSETS = ["dc_menu", "dc_shared", "dc_net", "dc_item_ids", "dc_hero_plan", "dc_threat", "dc_fight", "dc_updater", "dc_stats"]
+ASSETS = ["dc_menu", "dc_shared", "dc_net", "dc_item_ids", "dc_hero_plan", "dc_threat", "dc_fight", "dc_updater", "dc_stats", "dc_runlog"]
 MODULES = ["selfplay", "autoplay", "combo", "sniper", "build", "stats", "updater", "helper"]
 
 

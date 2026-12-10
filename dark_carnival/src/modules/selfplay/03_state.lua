@@ -178,6 +178,7 @@ local function task_commit()
 		end
 		if COMBAT_TASKS[a] and COMBAT_TASKS[b] then return end
 		run.flap_logged_at = t_now + 5
+		RUNLOG.event("flap", {a = a, b = b})
 		log(string.format("task flapping: %s <-> %s (%d switches in %.1fs)", tostring(a), tostring(b), FLAP_COUNT, t_now - first.at))
 	end
 end

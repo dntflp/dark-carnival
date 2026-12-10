@@ -184,6 +184,23 @@ function T.forget()
 	units, scores, hero_motion = {}, {}, {}
 end
 
+-- per model: average error over the unit types with enough checks, and for how many it is the best
+function T.report_data()
+	local out = {}
+	for _, m in ipairs(MODELS) do
+		local sum, n, picked = 0, 0, 0
+		for class, c in pairs(scores) do
+			local s = c[m]
+			if s and s.n >= T.CFG.min_samples then
+				sum, n = sum + s.err, n + 1
+				if best_model(class) == m then picked = picked + 1 end
+			end
+		end
+		out[m] = {err = n > 0 and math.floor(sum / n + 0.5) or nil, types = n, best = picked}
+	end
+	return out
+end
+
 -- one line per model: average error over every unit type that has enough checks
 ---@return string
 function T.report()

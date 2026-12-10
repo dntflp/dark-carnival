@@ -2381,6 +2381,8 @@ local function auto_buy()
 			Log.Write(string.format("[Build] Куплено %s за %d (осталось %d%s)",
 				buyer.last_part_name or buyer.key or "?", math.floor(spent), math.floor(money),
 				buyer.active and buyer.active.partial and ", часть" or ""))
+			RUNLOG.event("buy", {item = buyer.last_part_name or buyer.key, spent = math.floor(spent), gold = math.floor(money),
+				partial = buyer.active and buyer.active.partial or nil})
 			buyer.misses, buyer.way = 0, 1
 			buyer.gold = nil
 			if bought_life then

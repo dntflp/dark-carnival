@@ -9,7 +9,14 @@ local fight_step, sustain
 -- the threat model fills shared.danger_at (nothing else in this script does) and reports enemy
 -- thinkers it doesn't know yet, so they can be registered as hazards
 threat.install()
-threat.on_unknown = function(modifier_name) log("threat: unknown enemy thinker", modifier_name) end
+threat.on_unknown = function(modifier_name)
+	log("threat: unknown enemy thinker", modifier_name)
+	RUNLOG.event("thinker", {modifier = modifier_name})
+end
+-- every ultimate / long-cooldown AoE that goes out, with how many it caught
+fight.on_cast = function(name, kind, hits)
+	RUNLOG.event("cast", {spell = name, kind = kind, hits = hits, enc = run.encounter})
+end
 fight.STACK.hold_max = TUNE.stack.cast_hold_max
 
 -- How much the hero can stand in at once (in enemy weight: creep 1, boss 3, hero 4). Grows with
@@ -934,12 +941,16 @@ local function stack_step(hero, units, hp, exit_rush)
 	-- no ready spell (or it just went out): nothing to gather for
 	local ab, radius = fight.stack_spell(hero)
 	if not ab then
-		if g then log("stack: done", string.format("%.1fs", t - g.started)) end
+		if g then
+			log("stack: done", string.format("%.1fs", t - g.started))
+			RUNLOG.event("stack", {phase = "done", s = t - g.started})
+		end
 		run.gather = nil
 		return false
 	end
 	if g and t > g.until_t then
 		log("stack: gave up, the pack did not form")
+		RUNLOG.event("stack", {phase = "gave_up"})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end
@@ -948,6 +959,7 @@ local function stack_step(hero, units, hp, exit_rush)
 	-- taking a beating or standing in a telegraph mid-gather: drop it, normal fighting/dodging takes over
 	if g and (hp < G.hp_abort or (shared.danger_at and shared.danger_at(hx, hy) > 0)) then
 		log("stack: aborted", string.format("hp %.0f%%", hp * 100))
+		RUNLOG.event("stack", {phase = "aborted", hp = hp})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end
@@ -984,6 +996,7 @@ local function stack_step(hero, units, hp, exit_rush)
 			until_t = t + G.pull_time + G.collapse_time + 0.5}
 		run.gather = g
 		log("stack: pulling", total, "units for", Ability.GetName(ab))
+		RUNLOG.event("stack", {phase = "pull", units = total, spell = Ability.GetName(ab)})
 	end
 	if g.phase == "pull" then
 		if t - g.since < G.pull_time and fight.dist(hx, hy, g.x, g.y) > 60 then

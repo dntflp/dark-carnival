@@ -20,6 +20,8 @@ Miscellaneous → Other → Dark Carnival. Later versions can be installed from 
 | `tools/build.py` | assemble the bundle (`--check`: fail when it is out of date) |
 | `tools/test/` | runs the bundle in a Lua 5.3 VM against a mocked Umbrella API (`npm install` once, then `node run.js`) |
 | `tools/release.py` | cut a release from `CHANGELOG.md` |
+| `tools/sync_stats.py` | hero plans from the replay stats (`--plan`), copy of the stats for the `stats` branch (`--mirror`) |
+| `tools/analyze_runs.py` | report from run logs (`--pull root@HOST` copies them from the receiver into the git-ignored `runs/`) |
 | `server/` | run log receiver for the home network (`receiver.py` + systemd unit + `install.sh`) |
 
 ## Releasing
@@ -29,3 +31,10 @@ Miscellaneous → Other → Dark Carnival. Later versions can be installed from 
    `latest.json`, commits and tags locally.
 3. `python3 tools/release.py 0.2.0 --publish-existing` (or run step 2 with `--push`) — pushes the tag,
    then `main`, and creates the GitHub Release.
+
+## Run logs
+
+With "Service → Debug → Record Runs" on, every match is written to Umbrella's `assets\data\dc_run_*.jsonl`.
+Put an address into `assets\data\dc_runs_endpoint.txt` (e.g. `http://192.168.2.51:8797`) and finished
+matches are sent to the receiver in `server/`; "Test Sending" checks the connection. Then
+`python3 tools/analyze_runs.py --pull root@192.168.2.51` prints the report.

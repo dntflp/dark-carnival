@@ -10,4 +10,5 @@ local STATS = __require("assets.dc_stats")
 local PAGES = __require("assets.dc_menu")
 local shared = __require("assets.dc_shared")
 local threat = fight.threat
+local RUNLOG = __require("assets.dc_runlog")
 

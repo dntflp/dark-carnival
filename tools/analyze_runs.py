@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Turn Dark Carnival run logs into a report (markdown on stdout).
+
+    python3 tools/analyze_runs.py                         every *.jsonl under runs/
+    python3 tools/analyze_runs.py --pull root@192.168.2.51   first copy the receiver's logs into runs/
+    python3 tools/analyze_runs.py path/or/file ...        other places
+    --since 2026-12-10                                     only runs from that day on (by folder/file date)
+
+runs/ is git-ignored: logs stay on this machine. Event types: see dark_carnival/src/assets/dc_runlog.lua.
+"""
+import json
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RUNS = REPO_ROOT / "runs"
+PROFILES = {0: "Careful", 1: "Balanced", 2: "Farm"}
+
+
+def load(paths, since):
+    runs = []
+    files = []
+    for p in paths:
+        p = Path(p)
+        files += sorted(p.rglob("*.jsonl")) if p.is_dir() else [p]
+    for f in files:
+        if since and since.replace("-", "") > "".join(ch for ch in (f.parent.name + f.name) if ch.isdigit())[:8]:
+            continue
+        events = []
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and isinstance(ev.get("t"), str):
+                events.append(ev)
+        if any(e["t"] != "probe" for e in events):
+            runs.append({"file": f, "events": events})
+    return runs
+
+
+def first(events, t):
+    return next((e for e in events if e["t"] == t), None)
+
+
+def table(rows, head):
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def top(counter, n=10):
+    return [(k, v) for k, v in counter.most_common(n)]
+
+
+def pct(a, b):
+    return "%d%%" % round(100 * a / b) if b else "-"
+
+
+def report(runs):
+    out = ["# Dark Carnival runs: %d" % len(runs), ""]
+    if not runs:
+        return "\n".join(out + ["No run logs found."])
+
+    # --- outcome by hero / profile / difficulty
+    groups = defaultdict(lambda: {"runs": 0, "rounds": [], "won": 0, "known": 0, "deaths": 0, "mins": []})
+    for r in runs:
+        ev = r["events"]
+        start, end = first(ev, "match_start") or {}, first(ev, "match_end") or {}
+        hero = str(start.get("hero", "?")).replace("npc_dota_hero_", "")
+        key = (hero, PROFILES.get(start.get("profile"), "?"), start.get("difficulty") or "?")
+        g = groups[key]
+        g["runs"] += 1
+        if isinstance(end.get("round"), (int, float)):
+            g["rounds"].append(end["round"])
+        if isinstance(end.get("won"), bool):
+            g["known"] += 1
+            g["won"] += end["won"]
+        g["deaths"] += sum(1 for e in ev if e["t"] == "death")
+        if ev and isinstance(ev[-1].get("gt"), (int, float)) and isinstance(ev[0].get("gt"), (int, float)):
+            g["mins"].append((ev[-1]["gt"] - ev[0]["gt"]) / 60)
+    rows = []
+    for (hero, prof, diff), g in sorted(groups.items(), key=lambda kv: -kv[1]["runs"]):
+        avg = lambda xs: "%.1f" % (sum(xs) / len(xs)) if xs else "-"
+        rows.append((hero, prof, diff, g["runs"], avg(g["rounds"]), "%d/%d" % (g["won"], g["known"]) if g["known"] else "-",
+                     "%.1f" % (g["deaths"] / g["runs"]), avg(g["mins"])))
+    out += ["## Outcome", "", table(rows, ["hero", "profile", "difficulty", "runs", "avg round", "won", "deaths/run", "minutes"]), ""]
+
+    # --- deaths
+    deaths = [e for r in runs for e in r["events"] if e["t"] == "death"]
+    out += ["## Deaths: %d" % len(deaths), ""]
+    if deaths:
+        by_enc = Counter(str(d.get("enc") or "?") for d in deaths)
+        by_task = Counter(str(d.get("task") or "?") for d in deaths)
+        crowd, drop, fast = [], [], 0
+        for d in deaths:
+            box = d.get("box") or []
+            if box:
+                crowd.append(max(s.get("near", 0) for s in box))
+                hp = [s.get("hp") for s in box if isinstance(s.get("hp"), (int, float))]
+                if len(hp) >= 2:
+                    drop.append(hp[0] - hp[-1])
+                    # from over half HP to dead inside the last 3 s of snapshots
+                    if len(hp) >= 6 and hp[-6] > 0.5:
+                        fast += 1
+        out.append(table(top(by_enc), ["stage", "deaths"]))
+        out.append("")
+        out.append(table(top(by_task), ["task at death", "deaths"]))
+        out.append("")
+        if crowd:
+            out.append("- most enemies within 700 in the last 10 s: avg %.1f, max %d" % (sum(crowd) / len(crowd), max(crowd)))
+        if drop:
+            out.append("- HP lost over the last 10 s: avg %d%%" % round(100 * sum(drop) / len(drop)))
+        out.append("- burst deaths (over 50%% HP three seconds before): %d of %d" % (fast, len(deaths)))
+        out.append("")
+
+    # --- stage exit
+    gates = Counter(e.get("why", "?") for r in runs for e in r["events"] if e["t"] == "gate")
+    harvest = [e for r in runs for e in r["events"] if e["t"] == "harvest"]
+    out += ["## Stage exit", "", table(top(gates), ["gate opened by", "times"]), ""]
+    if harvest:
+        hr = Counter(h.get("why", "?") for h in harvest)
+        secs = defaultdict(list)
+        for h in harvest:
+            if isinstance(h.get("s"), (int, float)):
+                secs[h.get("why", "?")].append(h["s"])
+        out.append(table([(k, v, "%.1f" % (sum(secs[k]) / len(secs[k])) if secs[k] else "-") for k, v in top(hr)],
+                         ["clear-before-exit ended by", "times", "avg seconds"]))
+        out.append("")
+
+    # --- stack & burst
+    stack = Counter(e.get("phase", "?") for r in runs for e in r["events"] if e["t"] == "stack")
+    casts = [e for r in runs for e in r["events"] if e["t"] == "cast"]
+    out += ["## Stack & Burst", ""]
+    pulls = stack.get("pull", 0)
+    out.append("- gathers: %d · done %s · gave up %s · aborted %s" % (
+        pulls, pct(stack.get("done", 0), pulls), pct(stack.get("gave_up", 0), pulls), pct(stack.get("aborted", 0), pulls)))
+    if casts:
+        by_spell = defaultdict(list)
+        for c in casts:
+            by_spell[str(c.get("spell", "?"))].append(c.get("hits") or 0)
+        out.append("")
+        out.append(table([(s, len(h), "%.1f" % (sum(h) / len(h)), sum(1 for x in h if x <= 2))
+                          for s, h in sorted(by_spell.items(), key=lambda kv: -len(kv[1]))],
+                         ["ultimate / big AoE", "casts", "avg caught", "casts on 2 or fewer"]))
+    out.append("")
+
+    # --- problems
+    stuck = Counter("%s (%s)" % (e.get("task", "?"), e.get("enc", "?")) for r in runs for e in r["events"] if e["t"] == "stuck")
+    flaps = Counter("%s <-> %s" % tuple(sorted((str(e.get("a")), str(e.get("b"))))) for r in runs for e in r["events"] if e["t"] == "flap")
+    errors = Counter(str(e.get("msg", "?"))[:120] for r in runs for e in r["events"] if e["t"] == "error")
+    thinkers = Counter(e.get("modifier", "?") for r in runs for e in r["events"] if e["t"] == "thinker")
+    out += ["## Problems", ""]
+    for title, c, head in (("Stuck (watchdog)", stuck, "task (stage)"), ("Flapping", flaps, "pair"),
+                           ("Errors", errors, "message"), ("Unknown enemy thinkers (hazard candidates)", thinkers, "modifier")):
+        out.append("**%s:** %s" % (title, "none" if not c else ""))
+        if c:
+            out.append("")
+            out.append(table(top(c), [head, "times"]))
+        out.append("")
+
+    # --- shop and NPCs
+    buys = Counter(str(e.get("item", "?")) for r in runs for e in r["events"] if e["t"] == "buy" and not e.get("partial"))
+    picks = Counter("%s #%s" % (e.get("npc", "?"), e.get("pick", "?")) for r in runs for e in r["events"] if e["t"] == "npc_pick")
+    out += ["## Shop and NPCs", "", table(top(buys, 15), ["bought", "times"]), "", table(top(picks, 10), ["NPC option", "times"]), ""]
+
+    # --- prediction (the last report of each run)
+    pred = defaultdict(list)
+    for r in runs:
+        last = [e for e in r["events"] if e["t"] == "prediction"]
+        if last:
+            for model, v in last[-1].items():
+                if isinstance(v, dict) and isinstance(v.get("err"), (int, float)):
+                    pred[model].append((v["err"], v.get("best", 0), v.get("types", 0)))
+    if pred:
+        out += ["## Motion prediction (error at 0.5 s, last report per run)", "",
+                table([(m, "%du" % round(sum(x[0] for x in v) / len(v)), sum(x[1] for x in v), sum(x[2] for x in v))
+                       for m, v in sorted(pred.items())], ["model", "avg error", "best for (unit types)", "of"]), ""]
+    return "\n".join(out)
+
+
+def main():
+    args = sys.argv[1:]
+    since = None
+    if "--since" in args:
+        i = args.index("--since")
+        since = args[i + 1]
+        del args[i:i + 2]
+    if "--pull" in args:
+        i = args.index("--pull")
+        host = args[i + 1]
+        del args[i:i + 2]
+        RUNS.mkdir(exist_ok=True)
+        subprocess.run(["rsync", "-a", "%s:/var/lib/dcruns/" % host, str(RUNS) + "/"], check=True)
+    paths = args or [RUNS]
+    print(report(load(paths, since)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

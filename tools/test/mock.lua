@@ -63,7 +63,10 @@ local function mem_file(path, mode)
 			return data
 		end,
 		write = function(self, s) buf[#buf + 1] = s return self end,
-		close = function() if mode:find("w", 1, true) then FS[path] = table.concat(buf) end end,
+		close = function()
+			if mode:find("w", 1, true) then FS[path] = table.concat(buf)
+			elseif mode:find("a", 1, true) then FS[path] = (FS[path] or "") .. table.concat(buf) end
+		end,
 	}
 end
 io = io or {}

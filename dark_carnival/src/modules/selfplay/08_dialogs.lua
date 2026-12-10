@@ -94,6 +94,7 @@ local function handle_dialog(hero)
 	end
 	if pick and pick >= 0 and t - d.opened > 0.45 then
 		log("pick", pick, d.npc)
+		RUNLOG.event("npc_pick", {npc = d.npc, pick = pick})
 		net.pick_option(pick, d.entindex)
 		d.picked = t
 		run.talked[d.entindex] = ((safe_only or is_tuner) and pick == 0) and "dismiss" or true
