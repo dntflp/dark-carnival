@@ -42,6 +42,7 @@ do
 	ui.profile = combo(main, "Profile", S.profile_modes, 1, "\u{f1de}", S.profile, S.profile_tip)
 	ui.lock_camera = switch(main, "Lock Camera on Hero", true, "\u{f030}", S.lock_camera, S.lock_camera_tip)
 	ui.status = switch(main, "Show Status", true, "\u{f108}", S.status, S.status_tip)
+	ui.jokes = switch(main, "Jokes in Chat", false, "\u{f4da}", S.jokes_on, S.jokes_on_tip)
 
 	ui.fight = switch(combat, "Fight", true, "\u{f71d}", S.fight, S.fight_tip)
 	ui.items = switch(combat, "Use Items", true, "\u{f290}", S.items, S.items_tip)

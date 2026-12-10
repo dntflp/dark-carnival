@@ -180,6 +180,18 @@ check("bounce ball: a zone around it", threat.hazard_at(-650, 900) == 1 and thre
 ball.x = 90000
 __world.gen = __world.gen + 1
 
+-- a nameless projectile carrier (Cogliacci's wheel): its spot and the ground ahead of it
+NPC.HasModifier = function(e, m) return e.mods ~= nil and e.mods[m] == true end
+facing.x, facing.y = 0, 1
+local shot = unit({name = "", x = 600, y = -900, mods = {modifier_projectile_vision = true}})
+__world.gen = __world.gen + 1
+check("projectile: a zone on it and ahead of it", threat.hazard_at(600, -900) == 1 and threat.hazard_at(600, -600) == 1
+	and threat.hazard_at(600, -1200) == 0 and threat.hazard_at(900, -900) == 0)
+shot.x = 90000
+facing.x, facing.y = -1, 0
+NPC.HasModifier = function() return false end
+__world.gen = __world.gen + 1
+
 -- what stood around a big hit: nearest first, thinkers with their modifiers
 local around = threat.surroundings(1000, 100, 900)
 check("surroundings: thinkers within reach, nearest first", #around >= 1 and around[1].d == 100

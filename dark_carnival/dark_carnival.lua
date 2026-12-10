@@ -2014,6 +2014,8 @@ T.CFG = {
 	hazard_margin = 40,     -- hazard circles count this much bigger than they are
 	cast_hazard_min_r = 150, -- smaller no-target casts are not worth walking around
 	hazard_scan = 1800,     -- only enemies this close to us are checked for wind-ups
+	projectile_r = 170,     -- a carried projectile's zone, and how far ahead of it the zone runs
+	projectile_ahead = 350,
 	thinker_min_r = 100,    -- a thinker's spell radius outside these is not taken as its zone
 	thinker_max_r = 700,
 	strip_min_half = 110,   -- half-width of an aimed spell's strip when its width can't be read
@@ -2415,6 +2417,18 @@ local function rebuild_hazards()
 				local un = NPC.GetUnitName(npc) or ""
 				for piece, r in pairs(HAZARD_UNITS) do
 					if un:find(piece, 1, true) then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+				end
+				-- a nameless unit carrying a projectile: Cogliacci's wheel throws these, 2000 a hit
+				-- within 140-170 of the hero (beta 13 log). The ground just ahead of it too.
+				if un == "" and NPC.HasModifier(npc, "modifier_projectile_vision") then
+					local C = T.CFG
+					local ok_f, fwd = pcall(function() return Entity.GetRotation(npc):GetForward() end)
+					if ok_f and fwd then
+						hazards[#hazards + 1] = {x = p.x, y = p.y, x2 = p.x + fwd.x * C.projectile_ahead,
+							y2 = p.y + fwd.y * C.projectile_ahead, r = C.projectile_r}
+					else
+						hazards[#hazards + 1] = {x = p.x, y = p.y, r = C.projectile_r}
+					end
 				end
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)
@@ -6506,6 +6520,34 @@ local TEXT = {
 		party_roles = "Party Roles", party_roles_tip = "Splits objectives across teammates: 1 per button, 2 capture / 2 guard on rings.\nCapturers fall back to fight or kite if swarmed or low HP.",
 		sideshows = "Minigames", sideshows_tip = "Walks into bonus stages and steps on start buttons.\nSelf-Play does not play: Globe, Tightrope, Cannonball, Unicycle and Mystery Boxes are all played by Umbrella's built-in auto-play; the bot only walks in and waits out the round. Brawl is fought automatically.",
 	spotlight = "Boss Spotlight", spotlight_tip = "Moves into Puppet King's safe ring when it spawns far away.",
+	jokes_on = "Jokes in Chat", jokes_on_tip = "Posts a short joke to the match chat on every new room, at most once a minute.",
+	jokes = {
+		"I asked the clown for directions. He said: follow the honks.",
+		"My build is like a carousel: lots of spinning, no progress.",
+		"Why did the juggler quit? He couldn't keep things up.",
+		"The tightrope walker never argues. He always sees both sides.",
+		"Tidehunter lost his anchor. Now he just drifts through life.",
+		"Popcorn is free here. You pay in lives.",
+		"I'm not dead, I'm doing an encore.",
+		"The scariest ride in this park is the shop after round 5.",
+		"The magician made my gold disappear. Great trick, bad timing.",
+		"Arc makes a double so someone laughs at his jokes.",
+		"A pie to the face isn't damage, it's customer service.",
+		"Frogs here don't croak. The heroes do.",
+		"They told me to stay in the light. I'm a star anyway.",
+		"Broodmother spun a web. Still no Wi-Fi.",
+		"Don't fear the dark. Fear the guy in it with a wheel.",
+		"I'm not farming, I'm collecting memories.",
+		"Pugna drains life. So do Mondays.",
+		"Half the people here are clowns. The other half too.",
+		"The globe keeps rolling. So does my death counter.",
+		"I bought a ticket to the circus. Now I'm the exhibit.",
+		"The Dodger dodged. Me.",
+		"Clowns never get old. They just get rebooted.",
+		"Every gag here is a running gag. Mostly running away.",
+		"My hero has four lives. My patience has one.",
+		"Why do clowns hate math? Their numbers never add up to funny.",
+	},
 	hazard_dodge = "Step Out of Hazards", hazard_dodge_tip = "The bot steps out of the carnival's zones itself (pies, smashes, pools, Cogliacci's balls), taking over from Umbrella's Dodger when it keeps the hero inside. Off: zones are left to Umbrella's Dodger.",
 		boss_coins = "Boss Coins", boss_coins_tip = "Collects coins dropped during boss phases and after the kill.",
 		gather_phase = {pull = "pulling", collapse = "closing in"},
@@ -6565,6 +6607,34 @@ local TEXT = {
 		party_roles = "Роли в пати", party_roles_tip = "Распределяет команду по целям: по 1 на кнопку, 2 захват / 2 охрана на точках.\nПри низком HP или толпе захватывающий отходит и отбивается.",
 		sideshows = "Мини-игры", sideshows_tip = "Заходит на мини-игры и встаёт на стартовые кнопки.\nСам не играет: шары, канат, пушка, велик и шкатулки — встроенная автоигра Umbrella, бот только подходит и ждёт конца. Арену держит сам.",
 	spotlight = "Прожектор босса", spotlight_tip = "Заводит героя в безопасный круг Короля кукол, если он далеко.",
+	jokes_on = "Анекдоты в чат", jokes_on_tip = "Пишет короткую шутку в чат матча в каждой новой комнате, не чаще раза в минуту.",
+	jokes = {
+		"Клоун зашёл в бар. Бар закрылся, цирк уехал.",
+		"Мой билд как карусель: крутится, а толку ноль.",
+		"Жонглёр уволился: не смог удержаться на работе.",
+		"Канатоходец всегда в балансе. В отличие от этой игры.",
+		"Тайдхантер потерял якорь. Теперь плывёт по жизни.",
+		"Попкорн тут бесплатный. Платишь только жизнями.",
+		"Я не умер, я ушёл на бис.",
+		"Самый страшный аттракцион - магазин после 5 раунда.",
+		"Фокусник показал фокус: мои 3000 золота исчезли.",
+		"Арк делает клона, чтобы хоть кто-то смеялся над его шутками.",
+		"Пирог в лицо - это не урон, это сервис.",
+		"Лягушки тут не квакают. Квакают герои.",
+		"Мне сказали держаться в свете. Я и так звезда.",
+		"Бруда сплела сеть. Wi-Fi так и не появился.",
+		"Не бойся темноты. Бойся того, кто в ней с колесом.",
+		"Я не фармлю, я собираю впечатления.",
+		"Пугна высасывает жизнь. Как и понедельники.",
+		"Тут каждый второй - клоун. Каждый первый тоже.",
+		"Шар катится, счётчик смертей тоже.",
+		"Купил билет в цирк. Теперь я экспонат.",
+		"Доджер увернулся. От меня.",
+		"Клоуны не стареют. Их просто перезагружают.",
+		"Бесплатный сыр - в мышеловке, бесплатный пирог - в лицо.",
+		"У героя четыре жизни. У моего терпения одна.",
+		"Карнавал как жизнь: шумно, пёстро, и все хотят тебя ударить.",
+	},
 	hazard_dodge = "Выход из зон", hazard_dodge_tip = "Бот сам выходит из зон карнавала (пироги, удары, лужи, мячи Cogliacci) и забирает управление у доджера Umbrella, если тот держит героя внутри. Выкл.: от зон уклоняется только доджер Umbrella.",
 		boss_coins = "Монеты с босса", boss_coins_tip = "Собирает монеты на фазах босса и сразу после его убийства.",
 		gather_phase = {pull = "отбег", collapse = "сбор"},
@@ -6659,6 +6729,7 @@ do
 	ui.profile = combo(main, "Profile", S.profile_modes, 1, "\u{f1de}", S.profile, S.profile_tip)
 	ui.lock_camera = switch(main, "Lock Camera on Hero", true, "\u{f030}", S.lock_camera, S.lock_camera_tip)
 	ui.status = switch(main, "Show Status", true, "\u{f108}", S.status, S.status_tip)
+	ui.jokes = switch(main, "Jokes in Chat", false, "\u{f4da}", S.jokes_on, S.jokes_on_tip)
 
 	ui.fight = switch(combat, "Fight", true, "\u{f71d}", S.fight, S.fight_tip)
 	ui.items = switch(combat, "Use Items", true, "\u{f290}", S.items, S.items_tip)
@@ -9743,6 +9814,12 @@ local function nearest_pickup(hero, radius, opts)
 						if not skip_kind and safe_only then
 							if shared.danger_at and shared.danger_at(o.x, o.y) > 0.25 then
 								skip_kind = true
+							end
+						end
+						-- low, only healing is worth walking back to a boss for (a Tidehunter's Gush at round 4)
+						if not skip_kind and hp < 0.45 and kind ~= "hp" and kind ~= "life" then
+							for _, u in ipairs(fight.enemies(hero, o, 700)) do
+								if u.big then skip_kind = true break end
 							end
 						end
 						if not skip_kind and check_path then
@@ -20749,6 +20826,31 @@ local function selfplay_on_update_body()
 					end
 				end
 			end
+			-- Cogliacci's spotlight: the dark outside the ring is what kills, and the Dodger doesn't know
+			-- it is there. Out of the ring, or steered out of it, we walk in ourselves; a dodge that
+			-- leaves the ring is cut short at its edge.
+			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) and spot.active and spot.best
+				and ui.spotlight:Get() and not NPC.IsStunned(hero) then
+				local hpos, tp = Entity.GetAbsOrigin(hero), ext.target_pos
+				local out_now = not spot.point_inside(hpos.x, hpos.y, 40)
+				if out_now or (tp and not spot.point_inside(tp.x, tp.y, 20)) then
+					local aim = out_now and hpos or tp
+					local dest = spot.safe_point_in(spot.best, aim.x, aim.y, hpos.z, t)
+					if dest and (dest - hpos):Length2D() > 40 then
+						ext.clear_dodge()
+						ext.ignore_until = t + 0.6
+						set_task("spotlight_in")
+						order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest, nil, true)
+						run.last_move = {pos = dest, attack = false, until_t = t + 0.5}
+						log("the Dodger takes us out of the spotlight: back in")
+						if t - (run.override_logged or -9) > 2 then
+							run.override_logged = t
+							RUNLOG.event("dodger_override", {enc = run.encounter, hp = hp_frac(hero), why = "spotlight"})
+						end
+						return
+					end
+				end
+			end
 			-- the Dodger doesn't know the carnival's zones: standing in one with it steering us to ground
 			-- that is still inside (Cogliacci's wheel at difficulty 5), we step out ourselves
 			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) then
@@ -20867,7 +20969,23 @@ local function selfplay_on_update_body()
 	end
 end
 
+-- a short joke in the match chat on each new room, at most once a minute, none twice in a row of the list
+function selfplay.tell_joke(t)
+	if not ui.jokes:Get() or not run.encounter or run.encounter == "" then return end
+	if run.joke_at and t < run.joke_at then run.joke_at = nil end -- a new match: its clock starts over
+	if run.encounter == run.joke_enc or t - (run.joke_at or -math.huge) < 60 then return end
+	run.joke_enc, run.joke_at = run.encounter, t
+	local list = S.jokes
+	if not run.joke_deck or #run.joke_deck == 0 then
+		run.joke_deck = {}
+		for i = 1, #list do table.insert(run.joke_deck, math.random(#run.joke_deck + 1), i) end
+	end
+	local line = list[table.remove(run.joke_deck)]:gsub("[\";]", "")
+	pcall(Engine.ExecuteCommand, 'say "' .. line .. '"')
+end
+
 function selfplay.OnUpdate()
+	pcall(selfplay.tell_joke, GameRules.GetGameTime())
 	local profile = ui.profile:Get()
 	if profile ~= run.profile then apply_profile(profile) end
 	RUNLOG.tick()

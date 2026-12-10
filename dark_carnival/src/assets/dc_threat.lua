@@ -21,6 +21,8 @@ T.CFG = {
 	hazard_margin = 40,     -- hazard circles count this much bigger than they are
 	cast_hazard_min_r = 150, -- smaller no-target casts are not worth walking around
 	hazard_scan = 1800,     -- only enemies this close to us are checked for wind-ups
+	projectile_r = 170,     -- a carried projectile's zone, and how far ahead of it the zone runs
+	projectile_ahead = 350,
 	thinker_min_r = 100,    -- a thinker's spell radius outside these is not taken as its zone
 	thinker_max_r = 700,
 	strip_min_half = 110,   -- half-width of an aimed spell's strip when its width can't be read
@@ -422,6 +424,18 @@ local function rebuild_hazards()
 				local un = NPC.GetUnitName(npc) or ""
 				for piece, r in pairs(HAZARD_UNITS) do
 					if un:find(piece, 1, true) then hazards[#hazards + 1] = {x = p.x, y = p.y, r = r} end
+				end
+				-- a nameless unit carrying a projectile: Cogliacci's wheel throws these, 2000 a hit
+				-- within 140-170 of the hero (beta 13 log). The ground just ahead of it too.
+				if un == "" and NPC.HasModifier(npc, "modifier_projectile_vision") then
+					local C = T.CFG
+					local ok_f, fwd = pcall(function() return Entity.GetRotation(npc):GetForward() end)
+					if ok_f and fwd then
+						hazards[#hazards + 1] = {x = p.x, y = p.y, x2 = p.x + fwd.x * C.projectile_ahead,
+							y2 = p.y + fwd.y * C.projectile_ahead, r = C.projectile_r}
+					else
+						hazards[#hazards + 1] = {x = p.x, y = p.y, r = C.projectile_r}
+					end
 				end
 				for i = 0, 8 do
 					local ab = NPC.GetAbilityByIndex(npc, i)

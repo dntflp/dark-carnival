@@ -831,6 +831,12 @@ local function nearest_pickup(hero, radius, opts)
 								skip_kind = true
 							end
 						end
+						-- low, only healing is worth walking back to a boss for (a Tidehunter's Gush at round 4)
+						if not skip_kind and hp < 0.45 and kind ~= "hp" and kind ~= "life" then
+							for _, u in ipairs(fight.enemies(hero, o, 700)) do
+								if u.big then skip_kind = true break end
+							end
+						end
 						if not skip_kind and check_path then
 							if not plates.near_path_ok(pos, o, 110) then
 								skip_kind = true

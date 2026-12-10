@@ -3,6 +3,20 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.14
+
+### Русский
+- Анекдоты в чат: тумблер «Анекдоты в чат» в основных настройках (по умолчанию выключен). В каждой новой комнате бот пишет в чат матча короткую шутку, не чаще раза в минуту; шутки не повторяются, пока не кончится список
+- Прожектор Cogliacci: если доджер Umbrella уводит героя из круга в темноту или держит вне круга, бот забирает управление и возвращает героя в круг. На финальном боссе так умирали дважды
+- Снаряды колеса Cogliacci (по 2000 урона) — опасная зона вокруг снаряда и впереди по ходу полёта
+- На низком HP (меньше 45%) бот не идёт за лутом к боссу, кроме лечения и жизней: на 4-м раунде Арк вернулся за предметом к Тайдхантеру и погиб от Gush
+
+### English
+- Jokes in chat: the "Jokes in Chat" switch in the general settings (off by default). On every new room the bot posts a short joke to the match chat, at most once a minute; none repeats until the list is used up
+- Cogliacci's spotlight: when Umbrella's Dodger takes the hero out of the ring into the dark, or keeps it outside, the bot takes over and walks back in. Two deaths on the final boss came from this
+- Cogliacci's wheel projectiles (2000 a hit) are hazard zones around them and along their path
+- Low on health (under 45%) the bot doesn't walk to loot next to a boss, except healing and lives: at round 4 Arc went back for an item next to Tidehunter and died to Gush
+
 ## 0.1.0-beta.13
 
 ### Русский

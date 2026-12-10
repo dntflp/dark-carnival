@@ -1729,6 +1729,31 @@ local function selfplay_on_update_body()
 					end
 				end
 			end
+			-- Cogliacci's spotlight: the dark outside the ring is what kills, and the Dodger doesn't know
+			-- it is there. Out of the ring, or steered out of it, we walk in ourselves; a dodge that
+			-- leaves the ring is cut short at its edge.
+			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) and spot.active and spot.best
+				and ui.spotlight:Get() and not NPC.IsStunned(hero) then
+				local hpos, tp = Entity.GetAbsOrigin(hero), ext.target_pos
+				local out_now = not spot.point_inside(hpos.x, hpos.y, 40)
+				if out_now or (tp and not spot.point_inside(tp.x, tp.y, 20)) then
+					local aim = out_now and hpos or tp
+					local dest = spot.safe_point_in(spot.best, aim.x, aim.y, hpos.z, t)
+					if dest and (dest - hpos):Length2D() > 40 then
+						ext.clear_dodge()
+						ext.ignore_until = t + 0.6
+						set_task("spotlight_in")
+						order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest, nil, true)
+						run.last_move = {pos = dest, attack = false, until_t = t + 0.5}
+						log("the Dodger takes us out of the spotlight: back in")
+						if t - (run.override_logged or -9) > 2 then
+							run.override_logged = t
+							RUNLOG.event("dodger_override", {enc = run.encounter, hp = hp_frac(hero), why = "spotlight"})
+						end
+						return
+					end
+				end
+			end
 			-- the Dodger doesn't know the carnival's zones: standing in one with it steering us to ground
 			-- that is still inside (Cogliacci's wheel at difficulty 5), we step out ourselves
 			if not rush_door and ext.reason ~= "manual" and Entity.IsAlive(hero) then
@@ -1847,7 +1872,23 @@ local function selfplay_on_update_body()
 	end
 end
 
+-- a short joke in the match chat on each new room, at most once a minute; the whole list goes by before one repeats
+function selfplay.tell_joke(t)
+	if not ui.jokes:Get() or not run.encounter or run.encounter == "" then return end
+	if run.joke_at and t < run.joke_at then run.joke_at = nil end -- a new match: its clock starts over
+	if run.encounter == run.joke_enc or t - (run.joke_at or -math.huge) < 60 then return end
+	run.joke_enc, run.joke_at = run.encounter, t
+	local list = S.jokes
+	if not run.joke_deck or #run.joke_deck == 0 then
+		run.joke_deck = {}
+		for i = 1, #list do table.insert(run.joke_deck, math.random(#run.joke_deck + 1), i) end
+	end
+	local line = list[table.remove(run.joke_deck)]:gsub("[\";]", "")
+	pcall(Engine.ExecuteCommand, 'say "' .. line .. '"')
+end
+
 function selfplay.OnUpdate()
+	pcall(selfplay.tell_joke, GameRules.GetGameTime())
 	local profile = ui.profile:Get()
 	if profile ~= run.profile then apply_profile(profile) end
 	RUNLOG.tick()
