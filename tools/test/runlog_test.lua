@@ -104,7 +104,22 @@ check("probe: posts a probe event", sent[#sent].opts.data:find('"t":"probe"', 1,
 check("probe: shows the answer", RL.status and RL.status:find("HTTP 201", 1, true) ~= nil, RL.status)
 FS[dir .. "dc_runs_endpoint.txt"] = nil
 RL.probe()
-check("probe without the file says so", RL.status and RL.status:find("dc_runs_endpoint.txt", 1, true) ~= nil, RL.status)
+check("probe without the file names the full path", RL.status and RL.status:find(dir .. "dc_runs_endpoint.txt", 1, true) ~= nil, RL.status)
+-- files the way Windows makes them
+FS[dir .. "dc_runs_endpoint.txt"] = "\239\187\191http://192.168.2.51:8797\r\n"
+check("endpoint: UTF-8 BOM (Notepad)", RL.endpoint() == "http://192.168.2.51:8797", RL.endpoint())
+FS[dir .. "dc_runs_endpoint.txt"] = "\255\254h\0t\0t\0p\0:\0/\0/\0001\0.\0002\0:\0008\0\r\0\n\0"
+check("endpoint: UTF-16 LE (Notepad 'Unicode')", RL.endpoint() == "http://1.2:8", RL.endpoint())
+FS[dir .. "dc_runs_endpoint.txt"] = nil
+FS[dir .. "dc_runs_endpoint.txt.txt"] = "http://192.168.2.51:8797"
+check("endpoint: hidden-extension .txt.txt", RL.endpoint() == "http://192.168.2.51:8797", RL.endpoint())
+FS[dir .. "dc_runs_endpoint.txt.txt"] = nil
+FS[dir .. "dc_runs_endpoint.txt"] = "192.168.2.51:8797"
+local u, why, path = RL.endpoint()
+check("endpoint: no http:// -> says the file has no address", u == nil and why == "no_url" and path == dir .. "dc_runs_endpoint.txt", why)
+RL.probe()
+check("probe: no-address message", RL.status and RL.status:find("http://192.168.2.51:8797", 1, true) ~= nil, RL.status)
+FS[dir .. "dc_runs_endpoint.txt"] = nil
 
 -- ---------- rotation: the last 30 files ----------
 for i = 1, 35 do RL.begin({n = i}) RL.finish({}) end

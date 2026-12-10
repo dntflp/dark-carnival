@@ -5650,6 +5650,23 @@ local CONFIG = "dc_runlog"
 
 local dir = ((Engine and Engine.GetCheatDirectory and Engine.GetCheatDirectory()) or ""):gsub("[\\/]$", "") .. "\\assets\\data\\"
 RL.dir = dir
+local ENDPOINT_FILE = "dc_runs_endpoint.txt"
+
+local ru = false
+do
+	local ls = Menu.Find("SettingsHidden", "", "", "", "Main", "Language")
+	local nm = ls and ls:List() and ls:List()[ls:Get() + 1]
+	ru = nm and nm:match("%a+") == "ru"
+end
+local LT = ru and {
+	sent = "отправлен %s (в очереди %d)", dropped = "сервер отклонил %s: HTTP %d",
+	failed = "не отправилось (HTTP %s), повтор через %d мин", sending = "отправляю тест на %s ...",
+	test = "тест: HTTP %d %s", no_file = "нет файла %s", no_url = "в %s нет адреса вида http://192.168.2.51:8797",
+} or {
+	sent = "sent %s (%d left)", dropped = "server refused %s: HTTP %d",
+	failed = "send failed (HTTP %s), retry in %d min", sending = "sending a test to %s ...",
+	test = "test: HTTP %d %s", no_file = "no file %s", no_url = "%s holds no address like http://192.168.2.51:8797",
+}
 
 --#region JSON
 -- small encoder: logs are written while playing, so no dependency on whichever JSON module is loaded
@@ -5830,9 +5847,20 @@ local function show(text)
 	if RL.ui and RL.ui.status then pcall(RL.ui.status.ForceLocalization, RL.ui.status, text) end
 end
 
+-- The address file as people actually make it on Windows: Notepad may add a UTF-8 BOM or save
+-- UTF-16, and Explorer's hidden extensions turn the name into dc_runs_endpoint.txt.txt.
+-- Returns url, or nil plus why ("no_file" / "no_url") and the path looked at.
 function RL.endpoint()
-	local text = read_all("dc_runs_endpoint.txt")
-	local url = text and text:match("^%s*(https?://[%w%.%-:%[%]]+)/?%s*")
+	local name = ENDPOINT_FILE
+	local text = read_all(name)
+	if not text then
+		name = ENDPOINT_FILE .. ".txt"
+		text = read_all(name)
+	end
+	if not text then return nil, "no_file", dir .. ENDPOINT_FILE end
+	text = text:gsub("^\239\187\191", ""):gsub("^\255\254", ""):gsub("^\254\255", ""):gsub("\0", "")
+	local url = text:match("(https?://[%w%.%-:%[%]]+)")
+	if not url then return nil, "no_url", dir .. name end
 	return url
 end
 
@@ -5870,25 +5898,26 @@ function RL.tick()
 		if code == 201 or code == 400 or code == 413 then
 			for i = #q2, 1, -1 do if q2[i] == name then table.remove(q2, i) end end
 			list_set("queue", q2)
-			show(code == 201 and string.format("sent %s (%d left)", name, #q2) or string.format("dropped %s: HTTP %d", name, code))
+			show(code == 201 and string.format(LT.sent, name, #q2) or string.format(LT.dropped, name, code))
 		else
 			up.next_try = os.clock() + RETRY_AFTER
-			show(string.format("send failed (HTTP %s), retry in %d min", tostring(code), RETRY_AFTER // 60))
+			show(string.format(LT.failed, tostring(code), RETRY_AFTER // 60))
 		end
 	end)
 end
 
 -- the menu's test button: a tiny log straight to the endpoint, the answer goes to the status line
 function RL.probe()
-	local url = RL.endpoint()
+	local url, why, path = RL.endpoint()
 	if not url then
-		show("no " .. dir .. "dc_runs_endpoint.txt")
+		show(string.format(LT[why], path))
+		if Log and Log.Write then Log.Write("[DarkCarnival runlog] " .. RL.status) end
 		return
 	end
-	show("sending a test to " .. url .. " ...")
+	show(string.format(LT.sending, url))
 	local body = encode({t = "probe", gt = gt(), install = install_id(), field = "data+body"}) .. "\n"
 	post(url, body, function(code, response)
-		show(string.format("test: HTTP %d %s", code, tostring(response or ""):sub(1, 60)))
+		show(string.format(LT.test, code, tostring(response or ""):sub(1, 60)))
 		if Log and Log.Write then Log.Write("[DarkCarnival runlog] " .. RL.status) end
 	end)
 end
