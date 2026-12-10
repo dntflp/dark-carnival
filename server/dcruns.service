@@ -11,6 +11,8 @@ Environment=DCRUNS_DIR=/var/lib/dcruns
 Environment=DCRUNS_PORT=8797
 Environment=DCRUNS_ALLOW=192.168.1.0/24,192.168.2.0/24,127.0.0.1/32
 Environment=DCRUNS_RATE_PER_HOUR=30
+# a long match with HUD probes runs past 1 MB
+Environment=DCRUNS_MAX_BODY=4194304
 Environment=DCRUNS_QUOTA_BYTES=2147483648
 # /var/lib/dcruns, owned by dcruns; the only place it may write
 StateDirectory=dcruns

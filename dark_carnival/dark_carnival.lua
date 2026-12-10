@@ -7524,6 +7524,7 @@ function gate.open(why, from_event)
 	if not run.backstage_open then
 		log("gate open:", why)
 		RUNLOG.event("gate", {why = why})
+		run.probe_due = {why = "gate_open", at = now() + 1}
 	end
 	run.backstage_open = true
 	if from_event then run.backstage_event = true end
@@ -7552,7 +7553,92 @@ function gate.reset(why, full)
 		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
 	end
 	log("gate reset:", why, full and "(full)" or "")
-	if full then RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num}) end
+	if full then
+		RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num})
+		run.probe_due = {why = "stage_start", at = now() + 3}
+	end
+end
+
+-- HUD probe (scouting for stars and lives): we don't yet know how the mode shows them, so record
+-- every HUD panel whose id or class mentions one of PROBE_WORDS, the game-mode entity fields that
+-- answer from PROBE_FIELDS, and the hero's matching modifiers. Goes to the run log as probe_hud;
+-- a probe identical to the previous one is logged as {same = true}.
+local PROBE_WORDS = {"star", "life", "lives", "heart", "medal", "score", "cog", "grade", "reward", "rank", "respawn"}
+local PROBE_FIELDS = {"m_nStars", "m_nStageStars", "m_nCurrentStars", "m_iStars", "m_nStarCount", "m_nLives",
+	"m_nLivesRemaining", "m_nBonusLives", "m_nTeamLives", "m_iLives", "m_nScore", "m_nStageScore", "m_nKills",
+	"m_nStageKills", "m_nCurrentRoundNumber", "m_nPhaseTimeLeft", "m_nPhase", "m_nCurrentStage", "m_nDifficulty",
+	"m_nCogs", "m_nStageCogs", "m_nRespawns"}
+local PROBE_MAX_PANELS, PROBE_MAX_NODES = 60, 4000
+
+function gate.probe(why)
+	if not RUNLOG.active() then return end
+	local function mentions(s)
+		s = tostring(s or ""):lower()
+		for _, w in ipairs(PROBE_WORDS) do
+			if s:find(w, 1, true) then return true end
+		end
+		return false
+	end
+	local panels, visited = {}, 0
+	local function walk(p, path, depth)
+		if not p or visited >= PROBE_MAX_NODES or #panels >= PROBE_MAX_PANELS or depth > 30 then return end
+		visited = visited + 1
+		local ok_id, id = pcall(p.GetID, p)
+		id = ok_id and type(id) == "string" and id or ""
+		local ok_c, classes = pcall(p.GetClassList, p)
+		classes = ok_c and type(classes) == "table" and classes or {}
+		local hit = mentions(id)
+		for _, c in ipairs(classes) do hit = hit or mentions(c) end
+		if hit then
+			local cls = {}
+			for i = 1, math.min(#classes, 8) do cls[i] = tostring(classes[i]) end
+			local ok_t, text = pcall(p.GetText, p)
+			local ok_v, vis = pcall(p.IsVisible, p)
+			panels[#panels + 1] = {id = id, cls = cls, text = ok_t and type(text) == "string" and text:sub(1, 40) or nil,
+				vis = ok_v and vis or nil, path = path:sub(-80)}
+		end
+		local ok_n, n = pcall(p.GetChildCount, p)
+		local here = id ~= "" and (path .. "/" .. id) or path
+		for i = 0, (ok_n and type(n) == "number" and n or 0) - 1 do
+			local ok_ch, ch = pcall(p.GetChild, p, i)
+			if ok_ch and ch then walk(ch, here, depth + 1) end
+		end
+	end
+	walk(hud_panel("DarkCarnivalGameHUD"), "", 0)
+	-- the game-mode entity (phase_left() finds it too, but lives further down the file)
+	local gm = run.gamemode
+	if not (gm and Entities.Contains(gm)) then
+		gm = nil
+		for _, e in ipairs(__world.entities()) do
+			if Entity.GetClassName(e) == "CDOTA_DarkCarnival_GameMode" then gm = e break end
+		end
+	end
+	local fields = {}
+	if gm and Entities.Contains(gm) then
+		for _, f in ipairs(PROBE_FIELDS) do
+			local ok, v = pcall(Entity.GetField, gm, f)
+			local tv = type(v)
+			if ok and (tv == "number" or tv == "boolean" or tv == "string") then fields[f] = v end
+		end
+	end
+	local mods = {}
+	local hero = Heroes.GetLocal()
+	for _, m in ipairs(hero and NPC.GetModifiers(hero) or {}) do
+		local mn = Modifier.GetName(m) or ""
+		if mentions(mn) and #mods < 20 then
+			local ok_s, stacks = pcall(Modifier.GetStackCount, m)
+			mods[#mods + 1] = {name = mn, stacks = ok_s and stacks or nil}
+		end
+	end
+	local data = {panels = panels, fields = fields, mods = mods}
+	local sig = RUNLOG.encode(data)
+	if sig == run.probe_sig then
+		RUNLOG.event("probe_hud", {why = why, same = true})
+		return
+	end
+	run.probe_sig = sig
+	data.why, data.visited = why, visited
+	RUNLOG.event("probe_hud", data)
 end
 
 -- objective type -> done, straight from the stage list classes
@@ -19774,6 +19860,7 @@ local function selfplay_on_update_body()
 		end
 		if run.was_alive and not alive then
 			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
+			pcall(gate.probe, "death")
 		end
 	end
 	run.was_alive = alive
@@ -19789,6 +19876,11 @@ local function selfplay_on_update_body()
 	end
 	if ext.check_auto_leave(hero, t) then return end
 	read_hud()
+	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
+		local why = run.probe_due.why
+		run.probe_due = nil
+		pcall(gate.probe, why)
+	end
 	survey_optional(hero)
 	if Entity.IsAlive(hero) then spot.scan(hero, t) else spot.active, spot.aim, spot.best = false, nil, nil end
 	if ext.enabled() then ext.tick(hero, t) end
@@ -20093,7 +20185,7 @@ function selfplay.OnGameEnd()
 		local ok_w, winner = pcall(GameRules.GetGameWinner)
 		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
 	end
-	run.team, run.was_alive, run.box_at = nil, nil, nil
+	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig = nil, nil, nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil

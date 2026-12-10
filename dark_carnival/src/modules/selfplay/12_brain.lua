@@ -1564,6 +1564,7 @@ local function selfplay_on_update_body()
 		end
 		if run.was_alive and not alive then
 			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
+			pcall(gate.probe, "death")
 		end
 	end
 	run.was_alive = alive
@@ -1579,6 +1580,11 @@ local function selfplay_on_update_body()
 	end
 	if ext.check_auto_leave(hero, t) then return end
 	read_hud()
+	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
+		local why = run.probe_due.why
+		run.probe_due = nil
+		pcall(gate.probe, why)
+	end
 	survey_optional(hero)
 	if Entity.IsAlive(hero) then spot.scan(hero, t) else spot.active, spot.aim, spot.best = false, nil, nil end
 	if ext.enabled() then ext.tick(hero, t) end
@@ -1883,7 +1889,7 @@ function selfplay.OnGameEnd()
 		local ok_w, winner = pcall(GameRules.GetGameWinner)
 		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
 	end
-	run.team, run.was_alive, run.box_at = nil, nil, nil
+	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig = nil, nil, nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil

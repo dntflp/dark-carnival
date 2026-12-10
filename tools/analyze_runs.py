@@ -181,6 +181,34 @@ def report(runs):
         out += ["## Motion prediction (error at 0.5 s, last report per run)", "",
                 table([(m, "%du" % round(sum(x[0] for x in v) / len(v)), sum(x[1] for x in v), sum(x[2] for x in v))
                        for m, v in sorted(pred.items())], ["model", "avg error", "best for (unit types)", "of"]), ""]
+    # --- HUD probe: what the mode shows for stars / lives, to learn how to read them
+    probes = [e for r in runs for e in r["events"] if e["t"] == "probe_hud" and not e.get("same")]
+    if probes:
+        ids = defaultdict(lambda: {"n": 0, "cls": Counter(), "text": Counter(), "path": Counter()})
+        fields = defaultdict(Counter)
+        mods = defaultdict(Counter)
+        for pr in probes:
+            for pn in pr.get("panels") or []:
+                d = ids[pn.get("id") or "(no id)"]
+                d["n"] += 1
+                d["cls"][" ".join(pn.get("cls") or [])] += 1
+                if pn.get("text"):
+                    d["text"][pn["text"]] += 1
+                d["path"][pn.get("path", "")] += 1
+            for k, v in (pr.get("fields") or {}).items():
+                fields[k][str(v)] += 1
+            for m in pr.get("mods") or []:
+                mods[m.get("name", "?")][str(m.get("stacks"))] += 1
+        out += ["## HUD probe (%d snapshots)" % len(probes), ""]
+        rows = [(i, d["n"], "; ".join(c for c, _ in d["cls"].most_common(4)), "; ".join(t for t, _ in d["text"].most_common(4)),
+                 d["path"].most_common(1)[0][0]) for i, d in sorted(ids.items(), key=lambda kv: -kv[1]["n"])[:40]]
+        out += [table(rows, ["panel id", "seen", "classes", "texts", "path"]), ""]
+        if fields:
+            out += [table([(k, ", ".join("%s×%d" % (v, n) for v, n in c.most_common(8))) for k, c in sorted(fields.items())],
+                          ["game mode field", "values seen"]), ""]
+        if mods:
+            out += [table([(k, ", ".join("%s×%d" % (v, n) for v, n in c.most_common(6))) for k, c in sorted(mods.items())],
+                          ["hero modifier", "stacks seen"]), ""]
     return "\n".join(out)
 
 

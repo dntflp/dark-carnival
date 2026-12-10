@@ -270,6 +270,46 @@ check("runlog: harvest event with its reason", rl_text:find('"t":"harvest"', 1, 
 check("runlog: stack pull event", rl_text:find('"phase":"pull"', 1, true) ~= nil)
 run.gather = nil
 
+-- ---------- HUD probe (scouting stars and lives) ----------
+local function panel(id, classes, kids, text)
+	return {GetID = function() return id end, GetClassList = function() return classes or {} end,
+		GetText = function() return text end, IsVisible = function() return true end,
+		GetChildCount = function() return #(kids or {}) end, GetChild = function(_, i) return (kids or {})[i + 1] end}
+end
+local stars_panel = panel("StageStars", {"StarsEarned2"}, {panel("Star1", {"StarFilled"}), panel("Star2", {"StarFilled"}), panel("Star3", {"StarEmpty"})})
+local hud_root = panel("DarkCarnivalGameHUD", {}, {panel("Top", {}, {stars_panel, panel("LivesLabel", {"Lives"}, {}, "x3")}), panel("Junk", {"Other"})})
+hud_panel = function(id) if id == "DarkCarnivalGameHUD" then return hud_root end end
+local GM = {id = 999}
+Entities.GetAll = function() return {GM} end
+Entities.Contains = function(e) return e == GM end
+Entity.GetClassName = function(e) return e == GM and "CDOTA_DarkCarnival_GameMode" or "" end
+Entity.GetField = function(e, f) if e ~= GM then return nil end if f == "m_nLives" then return 3 end if f == "m_nCurrentRoundNumber" then return 7 end return nil end
+NPC.GetModifiers = function() return {"mod_life"} end
+Modifier.GetName = function(m) return m == "mod_life" and "modifier_dark_carnival_extra_life" or "" end
+Modifier.GetStackCount = function() return 2 end
+run.gamemode, run.probe_sig = nil, nil
+__world.gen = __world.gen + 1
+RUNLOG.begin({hero = "probe"})
+gate.probe("test")
+gate.probe("test again")
+local p_name
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do p_name = l end
+RUNLOG.finish({})
+local ptext = FS[RUNLOG.dir .. p_name] or ""
+check("probe: star panels found", ptext:find('"id":"Star3"', 1, true) and ptext:find('"StarEmpty"', 1, true), ptext:sub(1, 300))
+check("probe: lives label text", ptext:find('"text":"x3"', 1, true) ~= nil)
+check("probe: panel path", ptext:find('"/DarkCarnivalGameHUD/Top/StageStars"', 1, true) ~= nil)
+check("probe: unrelated panels skipped", not ptext:find('"Junk"', 1, true))
+check("probe: game mode fields", ptext:find('"m_nLives":3', 1, true) and ptext:find('"m_nCurrentRoundNumber":7', 1, true))
+check("probe: hero modifiers", ptext:find('"modifier_dark_carnival_extra_life"', 1, true) and ptext:find('"stacks":2', 1, true))
+check("probe: an unchanged probe is logged short", ptext:find('"same":true', 1, true) ~= nil)
+RUNLOG.begin({hero = "probe2"})
+gate.probe("no hud")
+hud_panel = function() return nil end
+run.probe_sig = nil
+check("probe: no HUD, no game mode -> no error", pcall(gate.probe, "empty"))
+RUNLOG.finish({})
+
 -- ---------- profiles ----------
 check("profile: Balanced by default", ui.profile:Get() == 1)
 check("profile: Balanced fights carefully (old default)", DC_COMBAT.careful() == true)
