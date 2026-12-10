@@ -1,16 +1,16 @@
 {
-  "version": "0.1.0-beta.5",
-  "tag": "dark-carnival-v0.1.0-beta.5",
+  "version": "0.1.0-beta.6",
+  "tag": "dark-carnival-v0.1.0-beta.6",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1358079,
-  "adler32": 3461771651,
+  "size": 1361919,
+  "adler32": 1435841230,
   "date": "2026-12-10",
   "notes": {
     "ru": [
-      "Журнал матча, оборванного вылетом или закрытием Dota, при следующем запуске закрывается с пометкой «прерван» и всё равно отправляется"
+      "Разведка для будущей логики «добиваем звёзды»: журнал матча записывает, как режим показывает звёзды и жизни (элементы интерфейса, поля режима, модификаторы героя). Поведение бота не меняется"
     ],
     "en": [
-      "A match cut short by a crash or by closing Dota is closed as \"interrupted\" on the next start and still gets sent"
+      "Scouting for the upcoming \"push for stars\" logic: the match log records how the mode shows stars and lives (HUD panels, game mode fields, hero modifiers). The bot plays as before"
     ]
   }
 }

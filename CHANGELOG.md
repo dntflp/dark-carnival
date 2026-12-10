@@ -3,6 +3,14 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.6
+
+### Русский
+- Разведка для будущей логики «добиваем звёзды»: журнал матча записывает, как режим показывает звёзды и жизни (элементы интерфейса, поля режима, модификаторы героя). Поведение бота не меняется
+
+### English
+- Scouting for the upcoming "push for stars" logic: the match log records how the mode shows stars and lives (HUD panels, game mode fields, hero modifiers). The bot plays as before
+
 ## 0.1.0-beta.5
 
 ### Русский
