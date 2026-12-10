@@ -141,6 +141,26 @@ for k in pairs(FS) do if k:find("dc_run_", 1, true) then on_disk = on_disk + 1 e
 check("rotation keeps 30 listed", listed == 30, listed)
 check("rotation deletes older files", on_disk <= 30, on_disk)
 
+-- ---------- a match that never ended (crash, Dota closed, scripts reloaded) ----------
+CONFIG_STORE["dc_runlog/queue"] = ""
+RL.begin({hero = "crash_test"})
+local cname = CONFIG_STORE["dc_runlog/open"]
+check("open match remembered", cname and cname:find("dc_run_", 1, true) == 1, cname)
+RL.event("stage", {enc = "x"})
+CLOCK = CLOCK + 11
+RL.tick() -- flushed, then the process dies: no finish
+local RL2 = __loaders["assets.dc_runlog"]() -- what loading the script again does
+check("recovered: queued for upload", (CONFIG_STORE["dc_runlog/queue"] or ""):find(cname, 1, true) ~= nil, CONFIG_STORE["dc_runlog/queue"])
+check("recovered: closed as interrupted", (FS[dir .. cname] or ""):find('"reason":"interrupted"', 1, true) ~= nil)
+check("recovered: events before the crash kept", (FS[dir .. cname] or ""):find('"t":"stage"', 1, true) ~= nil)
+check("recovered: not open any more", CONFIG_STORE["dc_runlog/open"] == "")
+__loaders["assets.dc_runlog"]()
+local count = select(2, (CONFIG_STORE["dc_runlog/queue"] or ""):gsub(cname, ""))
+check("a second load doesn't queue it twice", count == 1, count)
+RL2.begin({hero = "next"})
+RL2.finish({})
+check("a normal finish clears the open mark", CONFIG_STORE["dc_runlog/open"] == "")
+
 print(string.format("RUNLOG TESTS: %d passed, %d failed", passes, fails))
 FAILS = (FAILS or 0) + fails
 end)()

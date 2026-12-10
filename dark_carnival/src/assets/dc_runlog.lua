@@ -10,6 +10,10 @@
 --
 -- Event types: match_start, stage, gate, harvest, stack, cast, death (with the black box: the last
 -- BOX_SECONDS of snapshots), stuck, flap, error, buy, npc_pick, prediction, match_end.
+--
+-- A match that never reached its end (Dota crashed or was closed, scripts reloaded mid-match) is
+-- recovered the next time the script loads: its file gets match_end {reason = "interrupted"} and
+-- joins the upload queue. Only the last unflushed seconds are lost.
 local RL = {}
 
 local FLUSH_EVERY = 10
@@ -160,6 +164,21 @@ function RL.event(t, fields)
 	if t == "death" or t == "match_end" then flush() end
 end
 
+-- the file of a match that didn't end: close it as interrupted and queue it (runs at load)
+local function recover()
+	local open = Config.ReadString(CONFIG, "open", "") or ""
+	if open == "" then return end
+	Config.WriteString(CONFIG, "open", "")
+	if not read_all(open) then return end
+	append(open, encode({t = "match_end", reason = "interrupted"}) .. "\n")
+	local q = list_get("queue")
+	for _, name in ipairs(q) do if name == open then return end end
+	q[#q + 1] = open
+	list_set("queue", q)
+	if Log and Log.Write then Log.Write("[DarkCarnival runlog] recovered an interrupted match: " .. open) end
+end
+recover()
+
 -- start a new match file (a running one is finished first)
 function RL.begin(meta)
 	if not RL.enabled() then return end
@@ -168,6 +187,7 @@ function RL.begin(meta)
 	stamp = ok_d and stamp or tostring(os.time())
 	local name = string.format("dc_run_%s_%04x.jsonl", stamp, math.random(0, 0xffff))
 	cur = {name = name, buf = {}, flushed_at = os.clock()}
+	Config.WriteString(CONFIG, "open", name)
 	box, box_at = {}, -math.huge
 	local files = list_get("files")
 	files[#files + 1] = name
@@ -192,6 +212,7 @@ function RL.finish(fields)
 	local q = list_get("queue")
 	q[#q + 1] = cur.name
 	list_set("queue", q)
+	Config.WriteString(CONFIG, "open", "")
 	cur = nil
 end
 

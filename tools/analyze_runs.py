@@ -65,7 +65,7 @@ def report(runs):
         return "\n".join(out + ["No run logs found."])
 
     # --- outcome by hero / profile / difficulty
-    groups = defaultdict(lambda: {"runs": 0, "rounds": [], "won": 0, "known": 0, "deaths": 0, "mins": []})
+    groups = defaultdict(lambda: {"runs": 0, "rounds": [], "won": 0, "known": 0, "deaths": 0, "mins": [], "cut": 0})
     for r in runs:
         ev = r["events"]
         start, end = first(ev, "match_start") or {}, first(ev, "match_end") or {}
@@ -73,6 +73,8 @@ def report(runs):
         key = (hero, PROFILES.get(start.get("profile"), "?"), start.get("difficulty") or "?")
         g = groups[key]
         g["runs"] += 1
+        if end.get("reason") == "interrupted" or not end:
+            g["cut"] += 1
         if isinstance(end.get("round"), (int, float)):
             g["rounds"].append(end["round"])
         if isinstance(end.get("won"), bool):
@@ -85,8 +87,9 @@ def report(runs):
     for (hero, prof, diff), g in sorted(groups.items(), key=lambda kv: -kv[1]["runs"]):
         avg = lambda xs: "%.1f" % (sum(xs) / len(xs)) if xs else "-"
         rows.append((hero, prof, diff, g["runs"], avg(g["rounds"]), "%d/%d" % (g["won"], g["known"]) if g["known"] else "-",
-                     "%.1f" % (g["deaths"] / g["runs"]), avg(g["mins"])))
-    out += ["## Outcome", "", table(rows, ["hero", "profile", "difficulty", "runs", "avg round", "won", "deaths/run", "minutes"]), ""]
+                     "%.1f" % (g["deaths"] / g["runs"]), avg(g["mins"]), g["cut"]))
+    out += ["## Outcome", "", table(rows, ["hero", "profile", "difficulty", "runs", "avg round", "won", "deaths/run", "minutes",
+                                            "interrupted"]), ""]
 
     # --- deaths
     deaths = [e for r in runs for e in r["events"] if e["t"] == "death"]
