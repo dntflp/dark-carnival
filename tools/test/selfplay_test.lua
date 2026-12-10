@@ -357,6 +357,20 @@ run.flap_logged_at = 0
 for i = 1, 20 do tick_task(i % 2 == 0 and "boss" or "fight"); tick(0.2) end
 check("boss <-> fight is not flapping", not saw("task flapping"))
 
+-- ---------- leaving the match closes the log (no OnGameEnd after a fast leave) ----------
+CONFIG_STORE["dc_runlog/queue"] = ""
+RUNLOG.begin({hero = "left_test"})
+local lname
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do lname = l end
+run.left_at = nil
+selfplay.OnUpdateEx() -- not in a match (the mock Engine says so): the grace starts
+check("leave: not closed at once (reconnect grace)", RUNLOG.active())
+run.left_at = os.clock() - 25
+selfplay.OnUpdateEx()
+check("leave: closed after the grace", not RUNLOG.active())
+check("leave: queued for upload", (CONFIG_STORE["dc_runlog/queue"] or ""):find(lname, 1, true) ~= nil)
+check("leave: match_end says why", (FS[RUNLOG.dir .. lname] or ""):find('"reason":"left"', 1, true) ~= nil)
+
 -- ---------- profiles ----------
 check("profile: Balanced by default", ui.profile:Get() == 1)
 check("profile: Balanced fights carefully (old default)", DC_COMBAT.careful() == true)

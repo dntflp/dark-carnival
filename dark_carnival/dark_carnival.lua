@@ -20011,6 +20011,19 @@ end
 -- Called both in-game AND on the main menu (unlike OnUpdate which only runs inside a match!)
 function selfplay.OnUpdateEx()
 	ext.tick_session()
+	-- Out of the match for a while (main menu, the fast leave after the game): close its log here.
+	-- OnGameEnd doesn't come when the game is left from the result screen, and the next match then
+	-- went into the same, never-sent file. The grace keeps a quick reconnect in one log.
+	if RUNLOG.active() and not in_mode() then
+		run.left_at = run.left_at or os.clock()
+		if os.clock() - run.left_at > 20 then
+			pcall(gate.stage_turn)
+			RUNLOG.finish({reason = "left", round = shared.round_num})
+			run.left_at, run.stage_stats, run.was_alive, run.box_at, run.probe_due, run.probe_sig = nil, nil, nil, nil, nil, nil
+		end
+	else
+		run.left_at = nil
+	end
 	-- uploads also run on the main menu, where OnUpdate doesn't
 	RUNLOG.tick()
 end
@@ -20040,8 +20053,17 @@ local function selfplay_on_update_body()
 	local hero = Heroes.GetLocal()
 	if not hero then return end
 	local t = now()
-	-- run log: open the match file once, snapshot the black box, catch the moment we die
+	-- run log: open the match file once, snapshot the black box, catch the moment we die.
+	-- A different match id or the game clock going back means a new match: close the old log first.
+	local ok_m, match_id = pcall(GameRules.GetMatchID)
+	match_id = ok_m and match_id ~= 0 and match_id or nil
+	if RUNLOG.active() and ((match_id and run.log_match and match_id ~= run.log_match) or t < (run.log_t or 0) - 30) then
+		RUNLOG.finish({reason = "next match", round = shared.round_num})
+		run.stage_stats = nil
+	end
+	run.log_t = t
 	if ui.runlog:Get() and not RUNLOG.active() then
+		run.log_match = match_id
 		run.team = Entity.GetTeamNum(hero)
 		local settings = {}
 		for k, w in pairs(ui) do
