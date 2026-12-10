@@ -1,5 +1,5 @@
 
-local DC_VERSION = "0.1.0-beta.13"
+local DC_VERSION = "0.1.0-beta.14"
 -- how the version reads on screen, as the updater menu shows it: "0.1.0-beta.2" -> "0.1 beta 2"
 local DC_VERSION_LABEL = DC_VERSION:gsub("^(%d+%.%d+)%.0([%-]?)", "%1%2")
 	:gsub("%-(%a+)%.?(%d*)$", function(pre, n) return " " .. pre:lower() .. (n ~= "" and (" " .. n) or "") end)
@@ -20969,7 +20969,7 @@ local function selfplay_on_update_body()
 	end
 end
 
--- a short joke in the match chat on each new room, at most once a minute, none twice in a row of the list
+-- a short joke in the match chat on each new room, at most once a minute; the whole list goes by before one repeats
 function selfplay.tell_joke(t)
 	if not ui.jokes:Get() or not run.encounter or run.encounter == "" then return end
 	if run.joke_at and t < run.joke_at then run.joke_at = nil end -- a new match: its clock starts over
