@@ -3,6 +3,20 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.3
+
+### Русский
+- Журналы забегов: каждый матч пишется в assets\data\dc_run_*.jsonl — этапы, ворота, дочистка, стаки, ульты, смерти с последними 10 секундами перед ними, покупки, ошибки
+- Отправка журналов на свой сервер: адрес в assets\data\dc_runs_endpoint.txt, кнопка «Тест отправки» в «Сервис → Отладка»
+- Обновлятор видит новую версию сразу после выхода: читает манифест мимо кэшей CDN и через GitHub API
+- Версия на плашке бота показывается так же, как в меню обновлений
+
+### English
+- Run logs: every match goes to assets\data\dc_run_*.jsonl — stages, gates, clear-before-exit, packs, ultimates, deaths with the 10 seconds before them, purchases, errors
+- Sending logs to your own server: address in assets\data\dc_runs_endpoint.txt, a "Test Sending" button under Service → Debug
+- The updater sees a new version right after release: it reads the manifest past CDN caches and through the GitHub API
+- The status pill shows the version the same way as the updates menu
+
 ## 0.1.0-beta.2
 
 ### Русский
