@@ -20,6 +20,11 @@ check("vlabel plain", U.vlabel("1.2.3") == "1.2.3")
 check("vlabel rc.2", U.vlabel("1.0.0-rc.2") == "1.0 rc 2", U.vlabel("1.0.0-rc.2"))
 check("status pill label matches the updater's", DC_VERSION_LABEL == U.vlabel(DC_VERSION), DC_VERSION_LABEL .. " vs " .. U.vlabel(DC_VERSION))
 
+-- ---------- base64 (the GitHub contents API) ----------
+check("base64 Man", U.from_base64("TWFu") == "Man")
+check("base64 with padding and line breaks", U.from_base64("YW55IGNh\ncm5hbCBw\nbGVhcw==") == "any carnal pleas", U.from_base64("YW55IGNh\ncm5hbCBw\nbGVhcw=="))
+check("base64 empty", U.from_base64("") == "")
+
 -- ---------- checksum (reference values from zlib.adler32) ----------
 check("adler32 empty", U.adler32("") == 1)
 check("adler32 Wikipedia", U.adler32("Wikipedia") == 300286872, U.adler32("Wikipedia"))
@@ -38,16 +43,19 @@ local manifests = {
 	new = {version = NEW, tag = "dark-carnival-v" .. NEW, file = "dark_carnival/dark_carnival.lua", size = #new_body, adler32 = U.adler32(new_body), date = "2026-12-10", notes = {en = {"Stack & Burst", "Clear before exit"}, ru = {"Стак"}}},
 }
 MOCK_JSON["MANIFEST_OLD"], MOCK_JSON["MANIFEST_NEW"] = manifests.old, manifests.new
--- mirror 1 is a stale CDN edge (old manifest), mirror 2 is fresh, 3 is down, 4 serves junk
+-- raw is still on the old manifest, the GitHub API has the new one (base64-wrapped, with a line
+-- break like the real API), one jsDelivr edge serves junk, the other is down
+local API_WRAPPER = '{"encoding":"base64","content":"TUFOSUZF\nU1RfTkVX"}'
+MOCK_JSON[API_WRAPPER] = {encoding = "base64", content = "TUFOSUZF\nU1RfTkVX"}
 local serve_file = new_body
 local requests = {}
 HTTP.Request = function(method, url, opts, cb, tag)
 	requests[#requests + 1] = url
 	if url:find("latest.json", 1, true) then
 		if url:find("raw.githubusercontent", 1, true) then cb({code = 200, response = "MANIFEST_OLD"})
-		elseif url:find("gcore", 1, true) then cb({code = 200, response = "MANIFEST_NEW"})
-		elseif url:find("fastly", 1, true) then cb({code = 503})
-		else cb({code = 200, response = "<html>junk</html>"}) end
+		elseif url:find("api.github.com", 1, true) then cb({code = 200, response = API_WRAPPER})
+		elseif url:find("gcore", 1, true) then cb({code = 200, response = "<html>junk</html>"})
+		else cb({code = 503}) end
 	else
 		check("download comes from the manifest's tag", url:find("@dark-carnival-v" .. NEW, 1, true) or url:find("/dark-carnival-v" .. NEW .. "/", 1, true), url)
 		cb({code = 200, response = serve_file})
@@ -62,13 +70,21 @@ U.ui = {
 	auto = {Get = function() return false end},
 }
 U.check(true)
-check("check: highest version across mirrors wins", U.manifest and U.manifest.version == NEW, U.manifest and U.manifest.version)
+check("check: highest version across sources wins (the API's)", U.manifest and U.manifest.version == NEW, U.manifest and U.manifest.version)
+local raw_url, api_url
+for _, u in ipairs(requests) do
+	if u:find("raw.githubusercontent", 1, true) then raw_url = u end
+	if u:find("api.github.com", 1, true) then api_url = u end
+end
+check("check: raw is asked with a cache-busting query", raw_url and raw_url:find("/main/latest%.json%?t=%d+$") ~= nil, raw_url)
+check("check: the GitHub contents API is asked", api_url == "https://api.github.com/repos/dntflp/dark-carnival/contents/latest.json?ref=main", api_url)
+check("check: raw is asked first", requests[1] == raw_url)
 check("check: state available", U.state == "available", U.state)
 check("check: menu shows the offer", shown.status and shown.status:find("9.9.9", 1, true) ~= nil, shown.status)
 check("check: button says update", shown.button == "Update", shown.button)
 check("check: notes in the tooltip", shown.notes and shown.notes:find("Stack & Burst", 1, true) and shown.notes:find("2026-12-10", 1, true), shown.notes)
 check("check: auto-install off -> nothing downloaded", FS[PATH] == current)
-check("check: manifest remembered", CONFIG_STORE["dc_updater/manifest"] == "MANIFEST_NEW")
+check("check: manifest remembered (unwrapped)", CONFIG_STORE["dc_updater/manifest"] == "MANIFEST_NEW", CONFIG_STORE["dc_updater/manifest"])
 check("action is install", U.action() == "install")
 -- a broken download is refused on every mirror and the script is untouched
 serve_file = new_body:sub(1, -10)

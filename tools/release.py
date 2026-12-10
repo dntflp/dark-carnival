@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import zlib
 from datetime import date
 from pathlib import Path
@@ -165,6 +166,12 @@ def publish(version, tag, notes_md):
     if VERSION_RE.match(version).group(4):
         cmd.append("--prerelease")
     run(*cmd)
+    # jsDelivr caches @main for hours; ask it to drop the old manifest (best effort, the updater
+    # reads raw and the GitHub API first anyway)
+    try:
+        urllib.request.urlopen("https://purge.jsdelivr.net/gh/%s@main/latest.json" % repo, timeout=20).read()
+    except Exception as e:
+        print("release: jsDelivr purge failed (%s), its copy refreshes within 12 h" % e)
 
 
 if __name__ == "__main__":

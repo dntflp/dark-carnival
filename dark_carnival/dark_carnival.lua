@@ -4563,8 +4563,18 @@ local CONFIG = "dc_updater"
 local SCRIPT_NAMES = {"dark_carnival.lua", "dark_carnivalv2.4.lua", "dark_carnivalv2.3.lua"}
 local REPO = "dntflp/dark-carnival"
 local MANIFEST = "latest.json"
--- raw first (5 min cache), then the jsDelivr CDNs (cached for hours on a branch, so a stale edge
--- can only under-report: every mirror is asked and the highest version wins)
+-- The manifest sits on a branch, and CDNs cache a branch: jsDelivr resolves @main for up to 12 hours
+-- (a purge doesn't reliably cut that). So it is read from sources that are fresh: raw with a
+-- cache-busting query (raw keys its 5 min cache on the full URL) and the GitHub contents API
+-- (60 s cache, 60 requests/hour per IP - plenty for hourly checks), with jsDelivr last. Every
+-- source is asked and the highest version wins, so a stale one can only under-report.
+local MANIFEST_TPL = {
+	"https://raw.githubusercontent.com/%s/main/%s?t=%d",
+	"https://api.github.com/repos/%s/contents/%s?ref=main",
+	"https://gcore.jsdelivr.net/gh/%s@main/%s",
+	"https://cdn.jsdelivr.net/gh/%s@main/%s",
+}
+-- The script itself is fetched by tag: a tag never changes, so every cache of it is good.
 local MIRROR_TPL = {
 	"https://raw.githubusercontent.com/%s/%s/%s",
 	"https://gcore.jsdelivr.net/gh/%s@%s/%s",
@@ -4830,6 +4840,26 @@ end
 --#endregion
 
 --#region Manifest
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local b64_index = {}
+for i = 1, #B64 do b64_index[B64:sub(i, i)] = i - 1 end
+
+-- the contents API wraps files in base64 (with line breaks); plain arithmetic, no bit library
+local function from_base64(text)
+	local out, bits, count = {}, 0, 0
+	for ch in text:gmatch("[%w%+/]") do
+		bits = bits * 64 + b64_index[ch]
+		count = count + 6
+		if count >= 8 then
+			count = count - 8
+			out[#out + 1] = string.char(math.floor(bits / 2 ^ count) % 256)
+			bits = bits % 2 ^ count
+		end
+	end
+	return table.concat(out)
+end
+U.from_base64 = from_base64
+
 local function decode(text)
 	if not JSON or type(text) ~= "string" then return nil end
 	local ok, data = pcall(JSON.decode, JSON, text)
@@ -4891,7 +4921,7 @@ end
 -- and keeps the highest version any of them reports.
 function U.check(manual)
 	if U.state == "checking" or U.state == "loading" or U.state == "done" then return end
-	local list = mirrors()
+	local list = REPO ~= "" and MANIFEST_TPL or {}
 	if #list == 0 then U.state, U.err = "error", "err_net"; U.render() return end
 	if not JSON then U.state, U.err = "error", "err_manifest"; U.render() return end
 	U.state, U.err, U.err_codes = "checking", nil, nil
@@ -4934,6 +4964,11 @@ function U.check(manual)
 		local function got(code, body)
 			if answered then return end
 			answered = true
+			-- the contents API answers {content = base64 of the file, encoding = "base64", ...}
+			local wrapped = body and body:find('"encoding"', 1, true) and decode(body)
+			if wrapped and wrapped.encoding == "base64" and type(wrapped.content) == "string" then
+				body = from_base64(wrapped.content)
+			end
 			local m = body and read_manifest(decode(body))
 			if m then
 				if not best or vcmp(m.version, best.version) > 0 then best, best_raw = m, body end
@@ -4942,7 +4977,7 @@ function U.check(manual)
 			end
 			step()
 		end
-		if not http_get(string.format(list[cur], "main", MANIFEST), "dc_updater_check", got) then got("send", nil) end
+		if not http_get(string.format(list[cur], REPO, MANIFEST, os.time()), "dc_updater_check", got) then got("send", nil) end
 	end
 
 	step()
