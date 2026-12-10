@@ -701,23 +701,103 @@ end
 fight.STACK = {
 	enabled = true,   -- self-play's "Stack & Burst" switch
 	min_hits = 4,
-	share = 0.6,      -- of the enemies within `near` of us
+	share = 0.45,     -- of the enemies within `near` of us
 	near = 1200,
 	hold_max = 2.5,   -- seconds a ready spell may wait for the pack
 	hurt_hp = 0.40,   -- below this, fire at whatever is there
+	-- Spells with their own rule (matched by a part of the ability name): they fire only on `hits`
+	-- enemies caught, or at a boss when `boss`; no time-out, no low-HP shortcut.
+	SPELLS = {
+		noxious_plague = {hits = 10, boss = true}, -- Venomancer: a real pack or the boss
+	},
 }
 local stack_hold = {} -- ability entindex -> {since, last}
 
--- set by self-play's run log: called for every ultimate / long-cooldown AoE that goes out
+local function spell_rule(ability)
+	local name = Ability.GetName(ability) or ""
+	for key, rule in pairs(fight.STACK.SPELLS) do
+		if name:find(key, 1, true) then return rule end
+	end
+	return nil
+end
+
+-- the hits a gather has to bring for this spell (nil: the general rule)
+function fight.stack_need(ability)
+	local rule = fight.STACK.enabled and spell_rule(ability)
+	return rule and rule.hits or nil
+end
+
+local function big_within(units, x, y, r)
+	for _, u in ipairs(units) do
+		if u.big and dist(x, y, u.x, u.y) <= r + (u.hull or 24) * 0.5 then return true end
+	end
+	return false
+end
+
+-- set by self-play's run log: called for every ultimate / long-cooldown AoE that really went out
 fight.on_cast = nil
 local function report_cast(ability, kind, hits)
 	if fight.on_cast and precious(ability) then pcall(fight.on_cast, Ability.GetName(ability), kind, hits) end
 end
 
--- true: fire now; false: keep it for a tighter pack
-local function stack_ripe(ability, ctx, hits)
+-- Casts are checked: an order that hasn't started the cooldown by cast point + VERIFY_GRACE didn't
+-- happen (target out of reach or untargetable, cast interrupted). That target is left alone by the
+-- spell for FAIL_BACKOFF seconds (a spell without a target backs off itself), and the try is
+-- reported through fight.on_cast_fail. Spells without a cooldown can't be checked and aren't.
+local VERIFY_GRACE, FAIL_BACKOFF = 0.7, 5
+local pending = {}   -- ability entindex -> {ability, at, wait, kind, hits, target}
+local failed_on = {} -- "ability entindex:target entindex" -> game time until it may try again
+fight.on_cast_fail = nil
+
+local function issued(ability, kind, hits, target)
+	if (Ability.GetCooldownLength(ability) or 0) <= 0 then
+		report_cast(ability, kind, hits)
+		return
+	end
+	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
+		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE}
+end
+
+local function target_failed(ability, npc)
+	local until_t = failed_on[Entity.GetIndex(ability) .. ":" .. Entity.GetIndex(npc)]
+	return until_t ~= nil and GameRules.GetGameTime() < until_t
+end
+
+function fight.verify_casts()
+	local t = GameRules.GetGameTime()
+	for key, p in pairs(pending) do
+		local ok, cd = pcall(Ability.GetCooldown, p.ability)
+		if ok and (cd or 0) > 0 then
+			pending[key] = nil
+			report_cast(p.ability, p.kind, p.hits)
+		elseif not ok or t < p.at then
+			pending[key] = nil -- ability gone, or a new match
+		elseif t - p.at > p.wait then
+			pending[key] = nil
+			local tname
+			if p.target then
+				local ok_i, ti = pcall(Entity.GetIndex, p.target)
+				if ok_i then failed_on[key .. ":" .. ti] = t + FAIL_BACKOFF end
+				local ok_n, n = pcall(NPC.GetUnitName, p.target)
+				tname = ok_n and n or nil
+			else
+				sent[key] = t + FAIL_BACKOFF -- ready() waits until this is in the past
+			end
+			if fight.on_cast_fail then pcall(fight.on_cast_fail, Ability.GetName(p.ability), p.kind, tname) end
+		end
+	end
+	for k, until_t in pairs(failed_on) do
+		if t >= until_t or t < until_t - FAIL_BACKOFF - 1 then failed_on[k] = nil end
+	end
+end
+
+-- true: fire now; false: keep it for a tighter pack. boss_in: a boss would be caught.
+local function stack_ripe(ability, ctx, hits, boss_in)
 	local S = fight.STACK
-	if not S.enabled or not precious(ability) or ctx.hp < S.hurt_hp then return true end
+	if not S.enabled then return true end
+	local rule = spell_rule(ability)
+	if rule then return hits >= rule.hits or (rule.boss and boss_in == true) end
+	if not precious(ability) or ctx.hp < S.hurt_hp then return true end
 	for _, u in ipairs(ctx.units) do
 		if u.big or u.hero then return true end
 	end
@@ -787,6 +867,7 @@ end
 local shell_mem = {self_at = -99, ally = {}, last_seen = 0}
 
 function fight.cast_spell(ability, ctx)
+	fight.verify_casts()
 	local hero = ctx.hero
 	if not ready(hero, ability) or NPC.HasState(hero, SILENCED) or #ctx.units == 0 then return false end
 	local info = fight.spell_info(ability)
@@ -899,25 +980,52 @@ function fight.cast_spell(ability, ctx)
 		local score, hits = circle_score(units, hx, hy, info.radius, info.delay)
 		local burn = hp_in(units, function(u) return dist(hx, hy, u.x, u.y) <= info.radius end, hero)
 		if not worth(score, hits, ctx, ability) or not spell_worth(ability, ctx, score, burn) then return false end
-		if not stack_ripe(ability, ctx, hits) then return false end
+		if not stack_ripe(ability, ctx, hits, big_within(units, hx, hy, info.radius)) then return false end
 		Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
-		report_cast(ability, "around", hits)
+		issued(ability, "around", hits)
 		return true
 	elseif info.kind == "unit" then
-		local u = fight.best_unit(hx, hy, units, math.max(range, 150), info.radius, ctx.focus, true)
+		-- targets this spell just failed on (out of reach, untargetable) sit out for a few seconds
+		local cand = units
+		for _, o in ipairs(units) do
+			if target_failed(ability, o.npc) then
+				cand = {}
+				for _, c in ipairs(units) do
+					if not target_failed(ability, c.npc) then cand[#cand + 1] = c end
+				end
+				break
+			end
+		end
+		local focus = ctx.focus and not target_failed(ability, ctx.focus.npc) and ctx.focus or nil
+		local u = fight.best_unit(hx, hy, cand, math.max(range, 150), info.radius, focus, true)
+		local rule = fight.STACK.enabled and spell_rule(ability)
 		-- a spreading/splash ult (Noxious Plague...) goes to the middle of the biggest pack in
 		-- reach, not to whatever we happen to be hitting
-		if info.radius > 0 and precious(ability) and not (u and (u.big or u.hero)) then
+		if info.radius > 0 and precious(ability) and (rule or not (u and (u.big or u.hero))) then
 			local reach_units = {}
-			for _, o in ipairs(units) do
+			for _, o in ipairs(cand) do
 				if not o.immune and o.visible ~= false and dist(hx, hy, o.x, o.y) <= math.max(range, 150) + 150 then
 					reach_units[#reach_units + 1] = o
 				end
 			end
 			local pack = threat.stacks(reach_units, info.radius, info.delay, 1)[1]
 			local epi = pack and threat.epicenter(pack)
-			if epi then u = epi end
+			if rule then
+				-- the pack when it is big enough, else the boss when the rule allows it, else nothing
+				u = nil
+				if pack and pack.hits >= rule.hits then
+					u = epi
+				elseif rule.boss then
+					local best_d
+					for _, o in ipairs(reach_units) do
+						local d = dist(hx, hy, o.x, o.y)
+						if o.big and (not best_d or d < best_d) then u, best_d = o, d end
+					end
+				end
+			elseif epi then
+				u = epi
+			end
 		end
 		if not u then return false end
 		local score, burn = u.weight, hp_in({u}, function() return true end, hero)
@@ -927,10 +1035,10 @@ function fight.cast_spell(ability, ctx)
 			burn = hp_in(units, function(o) return dist(u.x, u.y, o.x, o.y) <= info.radius end, hero)
 		end
 		if not spell_worth(ability, ctx, score, burn) then return false end
-		if info.radius > 0 and not stack_ripe(ability, ctx, hits) then return false end
+		if (info.radius > 0 or rule) and not stack_ripe(ability, ctx, hits, u.big or big_within(units, u.x, u.y, info.radius)) then return false end
 		Ability.CastTarget(ability, u.npc, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
-		report_cast(ability, "unit", hits)
+		issued(ability, "unit", hits, u.npc)
 		return true
 	elseif info.kind == "ground" then
 		local radius = math.max(info.radius, 150)
@@ -939,9 +1047,10 @@ function fight.cast_spell(ability, ctx)
 		local burn = hp_in(units, function(u) return dist(x, y, u.x, u.y) <= radius end, hero)
 		if not single_ok_spell(ability) and not spell_worth(ability, ctx, score, burn) then return false end
 		if single_ok_spell(ability) and not leaves_ult_mana(hero, ability, ctx) then return false end
-		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits) then return false end
-		report_cast(ability, "ground", hits)
-		return cast_point(ability, x, y, ctx)
+		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits, big_within(units, x, y, radius)) then return false end
+		cast_point(ability, x, y, ctx)
+		issued(ability, "ground", hits)
+		return true
 	elseif info.kind == "line" then
 		local x, y, score, hits = fight.best_line(hx, hy, units, info.width, info.length, info.speed, info.delay, ctx.focus)
 		if not x or not worth(score, hits, ctx, ability) then return false end

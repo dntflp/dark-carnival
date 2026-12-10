@@ -8,8 +8,10 @@
 -- # are ignored) for the address to be written in. Logs carry the local hero and the run's events only: no Steam
 -- id, no player names; X-Install-Id is a random id made once per install.
 --
--- Event types: match_start, stage, gate, harvest, stack, cast, death (with the black box: the last
--- BOX_SECONDS of snapshots), stuck, flap, error, buy, npc_pick, prediction, match_end.
+-- Event types: match_start (with settings), stage, stage_end (duration, deaths, level, items, time
+-- per task, damage taken by source, slowest tick), gate, harvest, stack, cast (confirmed), cast_fail,
+-- death (with the black box: the last BOX_SECONDS of snapshots and the damage taken in them), stuck,
+-- flap, error, thinker, buy, npc_pick, npc_offer, probe_hud, prediction, match_end.
 --
 -- A match that never reached its end (Dota crashed or was closed, scripts reloaded mid-match) is
 -- recovered the next time the script loads: its file gets match_end {reason = "interrupted"} and
@@ -138,6 +140,7 @@ end
 RL.enabled = function() return true end -- self-play points this at its menu switch
 local cur = nil -- {name, buf, flushed_at}
 local box, box_at = {}, -math.huge
+local hurt_recent, hurt_stage = {}, {} -- damage taken: recent hits, totals for the stage
 
 local function gt()
 	local ok, t = pcall(GameRules.GetGameTime)
@@ -189,6 +192,7 @@ function RL.begin(meta)
 	cur = {name = name, buf = {}, flushed_at = os.clock()}
 	Config.WriteString(CONFIG, "open", name)
 	box, box_at = {}, -math.huge
+	hurt_recent, hurt_stage = {}, {}
 	local files = list_get("files")
 	files[#files + 1] = name
 	while #files > KEEP_FILES do
@@ -227,11 +231,39 @@ function RL.snapshot(snap)
 	while #box > BOX_SECONDS / BOX_EVERY do table.remove(box, 1) end
 end
 
+-- damage taken, by "attacker/spell": the last BOX_SECONDS for deaths, and totals for the stage
+function RL.hurt(key, amount)
+	if not cur or type(amount) ~= "number" or amount <= 0 then return end
+	local t = gt()
+	hurt_recent[#hurt_recent + 1] = {t = t, key = key, dmg = amount}
+	while hurt_recent[1] and (t - hurt_recent[1].t > BOX_SECONDS or t < hurt_recent[1].t) do table.remove(hurt_recent, 1) end
+	hurt_stage[key] = (hurt_stage[key] or 0) + amount
+end
+
+-- {key = damage} as a list of {src, dmg}, biggest first, at most n
+local function top(sums, n)
+	local list = {}
+	for k, v in pairs(sums) do list[#list + 1] = {src = k, dmg = math.floor(v + 0.5)} end
+	table.sort(list, function(a, b) return a.dmg > b.dmg end)
+	for i = #list, n + 1, -1 do list[i] = nil end
+	return list
+end
+
+-- the stage's damage taken, biggest sources first; starts a new count
+function RL.take_hurt(n)
+	local out = top(hurt_stage, n or 8)
+	hurt_stage = {}
+	return out
+end
+
 function RL.death(fields)
 	fields = fields or {}
 	fields.box = box
+	local sums = {}
+	for _, h in ipairs(hurt_recent) do sums[h.key] = (sums[h.key] or 0) + h.dmg end
+	fields.hurt = top(sums, 6)
 	RL.event("death", fields)
-	box = {}
+	box, hurt_recent = {}, {}
 end
 --#endregion
 

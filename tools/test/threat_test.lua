@@ -256,6 +256,70 @@ local sab, srad, skind = fight.stack_spell(HERO)
 check("stack_spell returns the ready ult", sab == H and srad == 300 and skind == "around", tostring(skind))
 fight.hero_spells = saved
 
+-- ---------- Venomancer's plague: 10 caught or the boss ----------
+fight.hero_spells = saved
+local casts_log, fails_log = {}, {}
+fight.on_cast = function(name, kind, hits) casts_log[#casts_log + 1] = {name = name, hits = hits} end
+fight.on_cast_fail = function(name, kind, target) fails_log[#fails_log + 1] = {name = name, target = target} end
+local function plague()
+	local a = new_ult(8, 2, 700)
+	a.name = "venomancer_noxious_plague_dc"
+	return a
+end
+local function pack_at(cx, cy, n)
+	local out = {}
+	for i = 1, n do out[#out + 1] = heavy(cx + math.cos(i) * 60, cy + math.sin(i) * 60) end
+	return out
+end
+GAME_TIME = 8000
+local P1 = plague()
+casts = {}
+check("plague: 9 in the pack -> held", fight.cast_spell(P1, ctx_for(pack_at(400, 0, 9))) == false and #casts == 0)
+GAME_TIME = 8010
+local ten = pack_at(400, 0, 10)
+local ctx10 = ctx_for(ten)
+check("plague: 10 in the pack -> cast", fight.cast_spell(P1, ctx10) == true)
+local tgt10 = casts[#casts] and casts[#casts].t
+local in10 = false
+for _, u in ipairs(ten) do if u.npc == tgt10 then in10 = true end end
+check("plague: aimed into the pack", in10)
+-- the cast is checked: the cooldown started -> reported with what it caught
+local cd_of = {}
+Ability.GetCooldown = function(a) return cd_of[a] or 0 end
+cd_of[P1] = 40
+GAME_TIME = GAME_TIME + 0.2
+fight.verify_casts()
+check("verified cast reported", #casts_log == 1 and casts_log[1].hits >= 10, #casts_log)
+-- a boss with only 3 adds: the rule allows the boss
+GAME_TIME = 8100
+local P2 = plague()
+local boss_fight = pack_at(400, 0, 3)
+local boss = heavy(450, 50)
+boss.big, boss.weight = true, 3
+boss_fight[#boss_fight + 1] = boss
+casts = {}
+check("plague: boss fight -> cast", fight.cast_spell(P2, ctx_for(boss_fight)) == true)
+check("plague: on the boss", casts[#casts] and casts[#casts].t == boss.npc)
+-- the order never went off (cooldown stays 0): reported, and the boss sits out for this spell
+GAME_TIME = GAME_TIME + 1.5
+fight.verify_casts()
+local plague_fails = 0
+for _, f in ipairs(fails_log) do if f.name == "venomancer_noxious_plague_dc" then plague_fails = plague_fails + 1 end end
+check("failed cast reported", plague_fails == 1, plague_fails)
+casts = {}
+check("failed target skipped for a while", fight.cast_spell(P2, ctx_for(boss_fight)) == false and #casts == 0)
+GAME_TIME = GAME_TIME + 6
+check("failed target allowed again later", fight.cast_spell(P2, ctx_for(boss_fight)) == true)
+-- nothing big, only 3: held
+GAME_TIME = 8300
+local P3 = plague()
+check("plague: 3 and no boss -> held", fight.cast_spell(P3, ctx_for(pack_at(400, 0, 3))) == false)
+-- the switch off: the old rules
+fight.STACK.enabled = false
+check("Stack & Burst off: plague as before", fight.cast_spell(P3, ctx_for(pack_at(400, 0, 3))) == true)
+fight.STACK.enabled = true
+Ability.GetCooldown = function() return 0 end
+
 print(string.format("THREAT TESTS: %d passed, %d failed", passes, fails))
 FAILS = (FAILS or 0) + fails
 end)()

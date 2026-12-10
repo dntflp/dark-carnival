@@ -169,7 +169,7 @@ check("harvest: ignores mobs far from the exit", combat_calls == 0)
 enemies = {}
 
 -- ---------- stack & burst: moving half ----------
-local ult = {name = "venomancer_noxious_plague_dc"}
+local ult = {name = "generic_ultimate_dc"}
 local have_ult = true
 fight.stack_spell = function() if have_ult then return ult, 300, "unit", 600 end return nil end
 local moves, orders, fsteps = {}, {}, 0
@@ -225,6 +225,19 @@ check("stack: switch off", stack_step(HERO, ring, 1.0, false) == false and fight
 ui.stack.value = true
 check("stack: switch syncs the cast gate", (stack_step(HERO, {}, 1.0, false) or true) and fight.STACK.enabled == true)
 check("stack: hold_max from TUNE", fight.STACK.hold_max == TUNE.stack.cast_hold_max)
+-- Venomancer's plague has its own rule: only a pack of 10 is worth gathering
+fight.stack_need = function(a) return a.name:find("noxious_plague", 1, true) and 10 or nil end
+local plague = {name = "venomancer_noxious_plague_dc"}
+fight.stack_spell = function() return plague, 300, "unit", 600 end
+run.gather, run.gather_next = nil, nil
+check("plague: no gather for 6", stack_step(HERO, ring, 1.0, false) == false and run.gather == nil)
+local big_ring = {}
+for k = 0, 11 do big_ring[#big_ring + 1] = creep(450 + math.cos(k * math.pi / 6) * 420, math.sin(k * math.pi / 6) * 420) end
+check("plague: gathers 12 spread out", stack_step(HERO, big_ring, 1.0, false) == true and run.gather ~= nil)
+run.gather, run.gather_next = nil, nil
+fight.stack_spell = function() if have_ult then return ult, 300, "unit", 600 end return nil end
+fight.stack_need = function() return nil end
+
 -- abort mid-gather when hurt
 run.gather, run.gather_next = nil, nil
 check("stack: starts again", stack_step(HERO, ring, 1.0, false) == true and run.gather ~= nil)
@@ -309,6 +322,40 @@ hud_panel = function() return nil end
 run.probe_sig = nil
 check("probe: no HUD, no game mode -> no error", pcall(gate.probe, "empty"))
 RUNLOG.finish({})
+
+-- ---------- stage summary ----------
+NPC.GetItemByIndex = function(h, i) if i == 0 then return {name = "item_wind_waker"} end end
+NPC.GetCurrentLevel = function() return 12 end
+RUNLOG.begin({hero = "stages"})
+GAME_TIME = 9000
+run.stage_stats = nil
+run.encounter = "combat_7_broodmother"
+gate.stage_turn()
+run.task_committed, run.task_since = "fight", GAME_TIME
+GAME_TIME = 9030
+set_task("to_exit") task_commit()
+run.stage_stats.deaths = 2
+RUNLOG.hurt("broodmother/spawn", 400)
+GAME_TIME = 9080
+run.encounter = "combat_8_jester_archers"
+gate.stage_turn()
+GAME_TIME = 9080.2
+gate.stage_turn() -- the same stage announced again 0.2 s later
+local sname
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do sname = l end
+RUNLOG.finish({})
+local stext = FS[RUNLOG.dir .. sname] or ""
+local n_end = select(2, stext:gsub('"t":"stage_end"', ""))
+check("stage_end: one per stage, the repeat ignored", n_end == 1, n_end)
+check("stage_end: duration, deaths, level, items", stext:find('"enc":"combat_7_broodmother"', 1, true) and stext:find('"deaths":2', 1, true)
+	and stext:find('"level":12', 1, true) and stext:find('"item_wind_waker"', 1, true), stext:sub(1, 400))
+check("stage_end: seconds per task", stext:find('"fight":30', 1, true) ~= nil)
+check("stage_end: damage by source", stext:find('"src":"broodmother/spawn"', 1, true) ~= nil)
+-- boss/fight label changes are one fight, not flapping
+printed = {}
+run.flap_logged_at = 0
+for i = 1, 20 do tick_task(i % 2 == 0 and "boss" or "fight"); tick(0.2) end
+check("boss <-> fight is not flapping", not saw("task flapping"))
 
 -- ---------- profiles ----------
 check("profile: Balanced by default", ui.profile:Get() == 1)

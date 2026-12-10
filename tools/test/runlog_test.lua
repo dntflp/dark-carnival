@@ -141,6 +141,25 @@ for k in pairs(FS) do if k:find("dc_run_", 1, true) then on_disk = on_disk + 1 e
 check("rotation keeps 30 listed", listed == 30, listed)
 check("rotation deletes older files", on_disk <= 30, on_disk)
 
+-- ---------- damage taken ----------
+RL.begin({hero = "hurt_test"})
+GAME_TIME = 5000
+RL.hurt("primal_beast/onslaught", 600)
+RL.hurt("creep_melee", 100)
+GAME_TIME = 5015
+RL.hurt("primal_beast/trample", 300)
+RL.hurt("creep_melee", 50)
+RL.hurt("creep_melee", 0)
+RL.death({enc = "x"})
+local hname
+for l in (CONFIG_STORE["dc_runlog/files"] or ""):gmatch("[^\n]+") do hname = l end
+local htext = FS[dir .. hname] or ""
+check("death: damage of the last 10 s only", htext:find('"src":"primal_beast/trample"', 1, true) and not htext:find("onslaught", 1, true), htext:sub(-300))
+local stage = RL.take_hurt(8)
+check("stage damage: totals, biggest first", stage[1] and stage[1].src == "primal_beast/onslaught" and stage[1].dmg == 600 and #stage == 3, stage[1] and stage[1].src)
+check("stage damage: reset after taking", #RL.take_hurt(8) == 0)
+RL.finish({})
+
 -- ---------- a match that never ended (crash, Dota closed, scripts reloaded) ----------
 CONFIG_STORE["dc_runlog/queue"] = ""
 RL.begin({hero = "crash_test"})

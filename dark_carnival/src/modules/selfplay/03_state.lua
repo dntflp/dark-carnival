@@ -62,6 +62,7 @@ local TUNE = {
 	rush = {
 		lane_clear = 3.5,       -- threat along the path at or under this counts as clear
 		camp_radius = 330, camp_threat = 5.0, camp_hp = 0.55, -- a clump at the door with HP under camp_hp
+		camp_crowd = 12.5,      -- ...or a clump this big whatever the HP (20 mobs killed a full-HP hero at a door)
 		boss_done_hp = 0.34, lane_hp = 0.32, near_hp = 0.28, mid_hp = 0.36, late_hp = 0.32,
 		near = 860, mid = 2200, far = 4200, -- path length to the exit
 		late_after = 2.5,       -- seconds into the rush before committing anyway
@@ -131,7 +132,9 @@ end
 -- The states are the keys of S.state (the status-pill labels); anything else is reported once.
 local TASK_LOG_N = 16
 local FLAP_WINDOW, FLAP_COUNT = 3.0, 6
-local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true}
+-- labels of the same fight: switching between them is not flapping
+local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true, boss = true, arena = true, hunt = true,
+	pull = true, cornered = true, breakout = true, gather = true}
 
 local function task_age()
 	return math.max(0, now() - (run.task_since or now()))
@@ -162,6 +165,10 @@ local function task_commit()
 	if task == run.task_committed then return end
 	local t_now = now()
 	local held = math.max(0, t_now - (run.task_since or t_now))
+	if run.stage_stats and run.task_committed then
+		local tt = run.stage_stats.tasks
+		tt[run.task_committed] = (tt[run.task_committed] or 0) + held
+	end
 	local tl = run.task_log or {}
 	run.task_log = tl
 	tl[#tl + 1] = {from = run.task_committed, to = task, detail = run.detail, at = t_now, held = held}

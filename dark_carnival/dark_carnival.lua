@@ -2300,7 +2300,19 @@ local function rebuild_hazards()
 						hazards[#hazards + 1] = {x = p.x, y = p.y, r = r}
 					elseif not reported[mn] and mn ~= "" then
 						reported[mn] = true
-						if T.on_unknown then T.on_unknown(mn) end
+						-- everything that helps register it later: its spell's radius, how long it lasts, who made it
+						local info = {}
+						pcall(function()
+							local ab = Modifier.GetAbility(m)
+							if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
+						end)
+						pcall(function() info.duration = Modifier.GetDuration(m) end)
+						pcall(function()
+							local c = Modifier.GetCaster(m)
+							info.caster = c and NPC.GetUnitName(c) or nil
+						end)
+						info.x, info.y = math.floor(p.x), math.floor(p.y)
+						if T.on_unknown then T.on_unknown(mn, info) end
 					end
 				end
 			else
@@ -3125,23 +3137,103 @@ end
 fight.STACK = {
 	enabled = true,   -- self-play's "Stack & Burst" switch
 	min_hits = 4,
-	share = 0.6,      -- of the enemies within `near` of us
+	share = 0.45,     -- of the enemies within `near` of us
 	near = 1200,
 	hold_max = 2.5,   -- seconds a ready spell may wait for the pack
 	hurt_hp = 0.40,   -- below this, fire at whatever is there
+	-- Spells with their own rule (matched by a part of the ability name): they fire only on `hits`
+	-- enemies caught, or at a boss when `boss`; no time-out, no low-HP shortcut.
+	SPELLS = {
+		noxious_plague = {hits = 10, boss = true}, -- Venomancer: a real pack or the boss
+	},
 }
 local stack_hold = {} -- ability entindex -> {since, last}
 
--- set by self-play's run log: called for every ultimate / long-cooldown AoE that goes out
+local function spell_rule(ability)
+	local name = Ability.GetName(ability) or ""
+	for key, rule in pairs(fight.STACK.SPELLS) do
+		if name:find(key, 1, true) then return rule end
+	end
+	return nil
+end
+
+-- the hits a gather has to bring for this spell (nil: the general rule)
+function fight.stack_need(ability)
+	local rule = fight.STACK.enabled and spell_rule(ability)
+	return rule and rule.hits or nil
+end
+
+local function big_within(units, x, y, r)
+	for _, u in ipairs(units) do
+		if u.big and dist(x, y, u.x, u.y) <= r + (u.hull or 24) * 0.5 then return true end
+	end
+	return false
+end
+
+-- set by self-play's run log: called for every ultimate / long-cooldown AoE that really went out
 fight.on_cast = nil
 local function report_cast(ability, kind, hits)
 	if fight.on_cast and precious(ability) then pcall(fight.on_cast, Ability.GetName(ability), kind, hits) end
 end
 
--- true: fire now; false: keep it for a tighter pack
-local function stack_ripe(ability, ctx, hits)
+-- Casts are checked: an order that hasn't started the cooldown by cast point + VERIFY_GRACE didn't
+-- happen (target out of reach or untargetable, cast interrupted). That target is left alone by the
+-- spell for FAIL_BACKOFF seconds (a spell without a target backs off itself), and the try is
+-- reported through fight.on_cast_fail. Spells without a cooldown can't be checked and aren't.
+local VERIFY_GRACE, FAIL_BACKOFF = 0.7, 5
+local pending = {}   -- ability entindex -> {ability, at, wait, kind, hits, target}
+local failed_on = {} -- "ability entindex:target entindex" -> game time until it may try again
+fight.on_cast_fail = nil
+
+local function issued(ability, kind, hits, target)
+	if (Ability.GetCooldownLength(ability) or 0) <= 0 then
+		report_cast(ability, kind, hits)
+		return
+	end
+	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
+		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE}
+end
+
+local function target_failed(ability, npc)
+	local until_t = failed_on[Entity.GetIndex(ability) .. ":" .. Entity.GetIndex(npc)]
+	return until_t ~= nil and GameRules.GetGameTime() < until_t
+end
+
+function fight.verify_casts()
+	local t = GameRules.GetGameTime()
+	for key, p in pairs(pending) do
+		local ok, cd = pcall(Ability.GetCooldown, p.ability)
+		if ok and (cd or 0) > 0 then
+			pending[key] = nil
+			report_cast(p.ability, p.kind, p.hits)
+		elseif not ok or t < p.at then
+			pending[key] = nil -- ability gone, or a new match
+		elseif t - p.at > p.wait then
+			pending[key] = nil
+			local tname
+			if p.target then
+				local ok_i, ti = pcall(Entity.GetIndex, p.target)
+				if ok_i then failed_on[key .. ":" .. ti] = t + FAIL_BACKOFF end
+				local ok_n, n = pcall(NPC.GetUnitName, p.target)
+				tname = ok_n and n or nil
+			else
+				sent[key] = t + FAIL_BACKOFF -- ready() waits until this is in the past
+			end
+			if fight.on_cast_fail then pcall(fight.on_cast_fail, Ability.GetName(p.ability), p.kind, tname) end
+		end
+	end
+	for k, until_t in pairs(failed_on) do
+		if t >= until_t or t < until_t - FAIL_BACKOFF - 1 then failed_on[k] = nil end
+	end
+end
+
+-- true: fire now; false: keep it for a tighter pack. boss_in: a boss would be caught.
+local function stack_ripe(ability, ctx, hits, boss_in)
 	local S = fight.STACK
-	if not S.enabled or not precious(ability) or ctx.hp < S.hurt_hp then return true end
+	if not S.enabled then return true end
+	local rule = spell_rule(ability)
+	if rule then return hits >= rule.hits or (rule.boss and boss_in == true) end
+	if not precious(ability) or ctx.hp < S.hurt_hp then return true end
 	for _, u in ipairs(ctx.units) do
 		if u.big or u.hero then return true end
 	end
@@ -3211,6 +3303,7 @@ end
 local shell_mem = {self_at = -99, ally = {}, last_seen = 0}
 
 function fight.cast_spell(ability, ctx)
+	fight.verify_casts()
 	local hero = ctx.hero
 	if not ready(hero, ability) or NPC.HasState(hero, SILENCED) or #ctx.units == 0 then return false end
 	local info = fight.spell_info(ability)
@@ -3323,25 +3416,52 @@ function fight.cast_spell(ability, ctx)
 		local score, hits = circle_score(units, hx, hy, info.radius, info.delay)
 		local burn = hp_in(units, function(u) return dist(hx, hy, u.x, u.y) <= info.radius end, hero)
 		if not worth(score, hits, ctx, ability) or not spell_worth(ability, ctx, score, burn) then return false end
-		if not stack_ripe(ability, ctx, hits) then return false end
+		if not stack_ripe(ability, ctx, hits, big_within(units, hx, hy, info.radius)) then return false end
 		Ability.CastNoTarget(ability, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
-		report_cast(ability, "around", hits)
+		issued(ability, "around", hits)
 		return true
 	elseif info.kind == "unit" then
-		local u = fight.best_unit(hx, hy, units, math.max(range, 150), info.radius, ctx.focus, true)
+		-- targets this spell just failed on (out of reach, untargetable) sit out for a few seconds
+		local cand = units
+		for _, o in ipairs(units) do
+			if target_failed(ability, o.npc) then
+				cand = {}
+				for _, c in ipairs(units) do
+					if not target_failed(ability, c.npc) then cand[#cand + 1] = c end
+				end
+				break
+			end
+		end
+		local focus = ctx.focus and not target_failed(ability, ctx.focus.npc) and ctx.focus or nil
+		local u = fight.best_unit(hx, hy, cand, math.max(range, 150), info.radius, focus, true)
+		local rule = fight.STACK.enabled and spell_rule(ability)
 		-- a spreading/splash ult (Noxious Plague...) goes to the middle of the biggest pack in
 		-- reach, not to whatever we happen to be hitting
-		if info.radius > 0 and precious(ability) and not (u and (u.big or u.hero)) then
+		if info.radius > 0 and precious(ability) and (rule or not (u and (u.big or u.hero))) then
 			local reach_units = {}
-			for _, o in ipairs(units) do
+			for _, o in ipairs(cand) do
 				if not o.immune and o.visible ~= false and dist(hx, hy, o.x, o.y) <= math.max(range, 150) + 150 then
 					reach_units[#reach_units + 1] = o
 				end
 			end
 			local pack = threat.stacks(reach_units, info.radius, info.delay, 1)[1]
 			local epi = pack and threat.epicenter(pack)
-			if epi then u = epi end
+			if rule then
+				-- the pack when it is big enough, else the boss when the rule allows it, else nothing
+				u = nil
+				if pack and pack.hits >= rule.hits then
+					u = epi
+				elseif rule.boss then
+					local best_d
+					for _, o in ipairs(reach_units) do
+						local d = dist(hx, hy, o.x, o.y)
+						if o.big and (not best_d or d < best_d) then u, best_d = o, d end
+					end
+				end
+			elseif epi then
+				u = epi
+			end
 		end
 		if not u then return false end
 		local score, burn = u.weight, hp_in({u}, function() return true end, hero)
@@ -3351,10 +3471,10 @@ function fight.cast_spell(ability, ctx)
 			burn = hp_in(units, function(o) return dist(u.x, u.y, o.x, o.y) <= info.radius end, hero)
 		end
 		if not spell_worth(ability, ctx, score, burn) then return false end
-		if info.radius > 0 and not stack_ripe(ability, ctx, hits) then return false end
+		if (info.radius > 0 or rule) and not stack_ripe(ability, ctx, hits, u.big or big_within(units, u.x, u.y, info.radius)) then return false end
 		Ability.CastTarget(ability, u.npc, false, ctx.push == true, true, ctx.tag)
 		mark(ability)
-		report_cast(ability, "unit", hits)
+		issued(ability, "unit", hits, u.npc)
 		return true
 	elseif info.kind == "ground" then
 		local radius = math.max(info.radius, 150)
@@ -3363,9 +3483,10 @@ function fight.cast_spell(ability, ctx)
 		local burn = hp_in(units, function(u) return dist(x, y, u.x, u.y) <= radius end, hero)
 		if not single_ok_spell(ability) and not spell_worth(ability, ctx, score, burn) then return false end
 		if single_ok_spell(ability) and not leaves_ult_mana(hero, ability, ctx) then return false end
-		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits) then return false end
-		report_cast(ability, "ground", hits)
-		return cast_point(ability, x, y, ctx)
+		if precious(ability) and not single_ok_spell(ability) and not stack_ripe(ability, ctx, hits, big_within(units, x, y, radius)) then return false end
+		cast_point(ability, x, y, ctx)
+		issued(ability, "ground", hits)
+		return true
 	elseif info.kind == "line" then
 		local x, y, score, hits = fight.best_line(hx, hy, units, info.width, info.length, info.speed, info.delay, ctx.focus)
 		if not x or not worth(score, hits, ctx, ability) then return false end
@@ -5638,8 +5759,10 @@ __loaders["assets.dc_runlog"] = function()
 -- # are ignored) for the address to be written in. Logs carry the local hero and the run's events only: no Steam
 -- id, no player names; X-Install-Id is a random id made once per install.
 --
--- Event types: match_start, stage, gate, harvest, stack, cast, death (with the black box: the last
--- BOX_SECONDS of snapshots), stuck, flap, error, buy, npc_pick, prediction, match_end.
+-- Event types: match_start (with settings), stage, stage_end (duration, deaths, level, items, time
+-- per task, damage taken by source, slowest tick), gate, harvest, stack, cast (confirmed), cast_fail,
+-- death (with the black box: the last BOX_SECONDS of snapshots and the damage taken in them), stuck,
+-- flap, error, thinker, buy, npc_pick, npc_offer, probe_hud, prediction, match_end.
 --
 -- A match that never reached its end (Dota crashed or was closed, scripts reloaded mid-match) is
 -- recovered the next time the script loads: its file gets match_end {reason = "interrupted"} and
@@ -5768,6 +5891,7 @@ end
 RL.enabled = function() return true end -- self-play points this at its menu switch
 local cur = nil -- {name, buf, flushed_at}
 local box, box_at = {}, -math.huge
+local hurt_recent, hurt_stage = {}, {} -- damage taken: recent hits, totals for the stage
 
 local function gt()
 	local ok, t = pcall(GameRules.GetGameTime)
@@ -5819,6 +5943,7 @@ function RL.begin(meta)
 	cur = {name = name, buf = {}, flushed_at = os.clock()}
 	Config.WriteString(CONFIG, "open", name)
 	box, box_at = {}, -math.huge
+	hurt_recent, hurt_stage = {}, {}
 	local files = list_get("files")
 	files[#files + 1] = name
 	while #files > KEEP_FILES do
@@ -5857,11 +5982,39 @@ function RL.snapshot(snap)
 	while #box > BOX_SECONDS / BOX_EVERY do table.remove(box, 1) end
 end
 
+-- damage taken, by "attacker/spell": the last BOX_SECONDS for deaths, and totals for the stage
+function RL.hurt(key, amount)
+	if not cur or type(amount) ~= "number" or amount <= 0 then return end
+	local t = gt()
+	hurt_recent[#hurt_recent + 1] = {t = t, key = key, dmg = amount}
+	while hurt_recent[1] and (t - hurt_recent[1].t > BOX_SECONDS or t < hurt_recent[1].t) do table.remove(hurt_recent, 1) end
+	hurt_stage[key] = (hurt_stage[key] or 0) + amount
+end
+
+-- {key = damage} as a list of {src, dmg}, biggest first, at most n
+local function top(sums, n)
+	local list = {}
+	for k, v in pairs(sums) do list[#list + 1] = {src = k, dmg = math.floor(v + 0.5)} end
+	table.sort(list, function(a, b) return a.dmg > b.dmg end)
+	for i = #list, n + 1, -1 do list[i] = nil end
+	return list
+end
+
+-- the stage's damage taken, biggest sources first; starts a new count
+function RL.take_hurt(n)
+	local out = top(hurt_stage, n or 8)
+	hurt_stage = {}
+	return out
+end
+
 function RL.death(fields)
 	fields = fields or {}
 	fields.box = box
+	local sums = {}
+	for _, h in ipairs(hurt_recent) do sums[h.key] = (sums[h.key] or 0) + h.dmg end
+	fields.hurt = top(sums, 6)
 	RL.event("death", fields)
-	box = {}
+	box, hurt_recent = {}, {}
 end
 --#endregion
 
@@ -6282,6 +6435,7 @@ local TUNE = {
 	rush = {
 		lane_clear = 3.5,       -- threat along the path at or under this counts as clear
 		camp_radius = 330, camp_threat = 5.0, camp_hp = 0.55, -- a clump at the door with HP under camp_hp
+		camp_crowd = 12.5,      -- ...or a clump this big whatever the HP (20 mobs killed a full-HP hero at a door)
 		boss_done_hp = 0.34, lane_hp = 0.32, near_hp = 0.28, mid_hp = 0.36, late_hp = 0.32,
 		near = 860, mid = 2200, far = 4200, -- path length to the exit
 		late_after = 2.5,       -- seconds into the rush before committing anyway
@@ -6351,7 +6505,9 @@ end
 -- The states are the keys of S.state (the status-pill labels); anything else is reported once.
 local TASK_LOG_N = 16
 local FLAP_WINDOW, FLAP_COUNT = 3.0, 6
-local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true}
+-- labels of the same fight: switching between them is not flapping
+local COMBAT_TASKS = {fight = true, approach = true, evade = true, kite = true, boss = true, arena = true, hunt = true,
+	pull = true, cornered = true, breakout = true, gather = true}
 
 local function task_age()
 	return math.max(0, now() - (run.task_since or now()))
@@ -6382,6 +6538,10 @@ local function task_commit()
 	if task == run.task_committed then return end
 	local t_now = now()
 	local held = math.max(0, t_now - (run.task_since or t_now))
+	if run.stage_stats and run.task_committed then
+		local tt = run.stage_stats.tasks
+		tt[run.task_committed] = (tt[run.task_committed] or 0) + held
+	end
 	local tl = run.task_log or {}
 	run.task_log = tl
 	tl[#tl + 1] = {from = run.task_committed, to = task, detail = run.detail, at = t_now, held = held}
@@ -7545,6 +7705,27 @@ function gate.close(why, with_boss)
 	if with_boss then run.boss_killed, run.backstage_since = false, nil end
 end
 
+-- Per-stage summary for the run log: stage_end with duration, deaths, level, items, seconds per
+-- task, damage taken by source and the slowest tick. A stage shorter than 2 s is the same stage
+-- announced twice (airlock exit and the stage-start notification), not a new one.
+function gate.stage_turn()
+	local st, t = run.stage_stats, now()
+	if st and t - st.at < 2 and t >= st.at then return end
+	if st and RUNLOG.active() then
+		local hero = Heroes.GetLocal()
+		local items, tasks = {}, {}
+		for i = 0, 5 do
+			local it = hero and NPC.GetItemByIndex(hero, i)
+			if it then items[#items + 1] = Ability.GetName(it) end
+		end
+		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
+		RUNLOG.event("stage_end", {enc = st.enc, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
+			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
+			hurt = RUNLOG.take_hurt(8)})
+	end
+	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0}
+end
+
 -- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
 function gate.reset(why, full)
 	run.backstage_open, run.ten_left, run.timed_stage = false, nil, nil
@@ -7554,6 +7735,7 @@ function gate.reset(why, full)
 	end
 	log("gate reset:", why, full and "(full)" or "")
 	if full then
+		gate.stage_turn()
 		RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num})
 		run.probe_due = {why = "stage_start", at = now() + 3}
 	end
@@ -7563,7 +7745,8 @@ end
 -- every HUD panel whose id or class mentions one of PROBE_WORDS, the game-mode entity fields that
 -- answer from PROBE_FIELDS, and the hero's matching modifiers. Goes to the run log as probe_hud;
 -- a probe identical to the previous one is logged as {same = true}.
-local PROBE_WORDS = {"star", "life", "lives", "heart", "medal", "score", "cog", "grade", "reward", "rank", "respawn"}
+local PROBE_WORDS = {"star", "life", "lives", "heart", "medal", "score", "cog", "grade", "reward", "rank", "respawn",
+	"victory", "defeat", "result"}
 local PROBE_FIELDS = {"m_nStars", "m_nStageStars", "m_nCurrentStars", "m_iStars", "m_nStarCount", "m_nLives",
 	"m_nLivesRemaining", "m_nBonusLives", "m_nTeamLives", "m_iLives", "m_nScore", "m_nStageScore", "m_nKills",
 	"m_nStageKills", "m_nCurrentRoundNumber", "m_nPhaseTimeLeft", "m_nPhase", "m_nCurrentStage", "m_nDifficulty",
@@ -8084,15 +8267,20 @@ function selfplay.OnUnitAnimation(data)
 end
 
 -- Debug ledger of what hurts us, by attacker and spell; printed with the beat and reset there.
+-- Damage taken, by attacker and spell: into the run log (deaths, stage summary) and the debug ledger.
 function selfplay.OnEntityHurt(data)
-	if not ui.debug:Get() or not data or not data.target or not data.damage then return end
+	local logging, debug = RUNLOG.active(), ui.debug:Get()
+	if not (logging or debug) or not data or not data.target or not data.damage then return end
 	local hero = Heroes.GetLocal()
 	if not hero or Entity.GetIndex(data.target) ~= Entity.GetIndex(hero) then return end
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src
-	run.hurt = run.hurt or {}
-	run.hurt[key] = (run.hurt[key] or 0) + data.damage
+	if logging then RUNLOG.hurt(key, data.damage) end
+	if debug then
+		run.hurt = run.hurt or {}
+		run.hurt[key] = (run.hurt[key] or 0) + data.damage
+	end
 end
 
 function selfplay.OnPostReceivedNetMessage(msg)
@@ -11334,9 +11522,15 @@ local fight_step, sustain
 -- the threat model fills shared.danger_at (nothing else in this script does) and reports enemy
 -- thinkers it doesn't know yet, so they can be registered as hazards
 threat.install()
-threat.on_unknown = function(modifier_name)
+threat.on_unknown = function(modifier_name, info)
 	log("threat: unknown enemy thinker", modifier_name)
-	RUNLOG.event("thinker", {modifier = modifier_name})
+	local ev = {modifier = modifier_name, enc = run.encounter}
+	for k, v in pairs(info or {}) do ev[k] = v end
+	RUNLOG.event("thinker", ev)
+end
+-- a cast order that never went off (cooldown didn't start): the target or the spell sits out a while
+fight.on_cast_fail = function(name, kind, target)
+	RUNLOG.event("cast_fail", {spell = name, kind = kind, target = target, enc = run.encounter})
 end
 -- every ultimate / long-cooldown AoE that goes out, with how many it caught
 fight.on_cast = function(name, kind, hits)
@@ -12300,11 +12494,12 @@ local function stack_step(hero, units, hp, exit_rush)
 				near[#near + 1] = u
 			end
 		end
-		if total < G.min_units or melee < total * G.melee_share then return false end
+		local need = fight.stack_need(ab)
+		if total < math.max(G.min_units, need or 0) or melee < total * G.melee_share then return false end
 		if shared.danger_at and shared.danger_at(hx, hy) > 0 then return false end
 		-- already tight: the cast gate takes it from here
 		local pack = threat.stacks(near, radius, 0, 1)[1]
-		if pack and pack.hits >= math.max(fight.STACK.min_hits, math.ceil(total * fight.STACK.share)) then return false end
+		if pack and pack.hits >= (need or math.max(fight.STACK.min_hits, math.ceil(total * fight.STACK.share))) then return false end
 		cx, cy = cx / total, cy / total
 		local away = math.atan(hy - cy, hx - cx)
 		local best_x, best_y, best_p
@@ -12334,6 +12529,7 @@ local function stack_step(hero, units, hp, exit_rush)
 		g.phase, g.since = "collapse", t
 	end
 	if t - g.since >= G.collapse_time then
+		RUNLOG.event("stack", {phase = "timeout", s = t - g.started})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end
@@ -19101,7 +19297,8 @@ local function stage_step(hero)
 				clump_threat = clump_threat + (u.threat or u.weight or 1)
 			end
 		end
-		local door_camped = clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp
+		local door_camped = (clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp)
+			or clump_threat >= TUNE.rush.camp_crowd
 		-- Wide boss arenas can be 2500-4000u across: commit to the open exit when boss is dead or lane is clear,
 		-- but never into a camped doorway with hp already falling.
 		local boss_done = run.boss_killed or run.objectives.DefeatBoss == true
@@ -19228,7 +19425,8 @@ local function stage_step(hero)
 			else
 				anchor_pull = (in_danger and 0.24) or 0.08
 			end
-			local hurt = not flood and hp_now < 0.42
+			-- low HP: stop dragging toward the exit, unless the clock is out and nothing is on us
+			local hurt = hp_now < 0.42 and (not flood or cw > lim_s * 0.5)
 			-- Never truncate room reach 36s early on easy rooms! Only shrink when clock approaches `travel + buf`.
 			-- Once `flood` is active (or left <= 10), NEVER leave the exit path to chase creeps away from `hold`!
 			local shrink_t = in_danger and 18 or 11
@@ -19845,8 +20043,16 @@ local function selfplay_on_update_body()
 	-- run log: open the match file once, snapshot the black box, catch the moment we die
 	if ui.runlog:Get() and not RUNLOG.active() then
 		run.team = Entity.GetTeamNum(hero)
+		local settings = {}
+		for k, w in pairs(ui) do
+			local ok, v = pcall(function() return w:Get() end)
+			if ok and (type(v) == "boolean" or type(v) == "number") then settings[k] = v end
+		end
+		local ok_l, lobby = pcall(GameRules.GetLobbyObjectJson)
 		RUNLOG.begin({hero = NPC.GetUnitName(hero), version = DC_VERSION, profile = ui.profile:Get(),
-			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil})
+			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil, settings = settings,
+			difficulty_raw = ok_l and type(lobby) == "string" and tonumber(lobby:match('"custom_difficulty"%s*:%s*(%d+)')) or nil})
+		gate.stage_turn()
 	end
 	local alive = Entity.IsAlive(hero)
 	if RUNLOG.active() then
@@ -19859,6 +20065,7 @@ local function selfplay_on_update_body()
 				near = #fight.enemies(hero, p, 700), enc = run.encounter})
 		end
 		if run.was_alive and not alive then
+			if run.stage_stats then run.stage_stats.deaths = run.stage_stats.deaths + 1 end
 			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
 			pcall(gate.probe, "death")
 		end
@@ -19876,6 +20083,7 @@ local function selfplay_on_update_body()
 	end
 	if ext.check_auto_leave(hero, t) then return end
 	read_hud()
+	fight.verify_casts()
 	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
 		local why = run.probe_due.why
 		run.probe_due = nil
@@ -20039,6 +20247,7 @@ local function selfplay_on_update_body()
 	end
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
+	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
 end
 
 function selfplay.OnUpdate()
@@ -20182,10 +20391,12 @@ function selfplay.OnGameEnd()
 	ext.release_camera()
 	fight.forget()
 	if RUNLOG.active() then
+		pcall(gate.probe, "match_end")
+		gate.stage_turn()
 		local ok_w, winner = pcall(GameRules.GetGameWinner)
 		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
 	end
-	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig = nil, nil, nil, nil, nil
+	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig, run.stage_stats = nil, nil, nil, nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil
@@ -27264,6 +27475,23 @@ function B.safe_dismiss_index(panel)
 	return opt0_danger and -1 or 0
 end
 
+-- the visible text of each EventOption, for the run log
+local function option_titles(panel)
+	local out = {}
+	each_child(panel, function(p)
+		local idx = tonumber((p:GetID() or ""):match("^EventOption(%d+)$"))
+		if not idx then return end
+		local words = {}
+		each_child(p, function(c)
+			local t = text_of(c)
+			if t and t ~= "" and #words < 3 then words[#words + 1] = t end
+		end)
+		out[#out + 1] = {i = idx, text = table.concat(words, " / "):sub(1, 90)}
+		return false
+	end)
+	return out
+end
+
 local function publish_npc_pick()
 	local now = os.clock()
 	if now < publish_next then return end
@@ -27288,6 +27516,11 @@ local function publish_npc_pick()
 	if text ~= published then
 		published = text
 		Config.WriteString("dc_shared", "npc_pick", text)
+		if text ~= "" and dialog then
+			pcall(function()
+				RUNLOG.event("npc_offer", {npc = dialog.npc, pick = tonumber(text:match(":(%-?%d+)$")), options = option_titles(panel)})
+			end)
+		end
 	end
 end
 

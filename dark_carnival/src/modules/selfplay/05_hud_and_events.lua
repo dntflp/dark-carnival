@@ -44,6 +44,27 @@ function gate.close(why, with_boss)
 	if with_boss then run.boss_killed, run.backstage_since = false, nil end
 end
 
+-- Per-stage summary for the run log: stage_end with duration, deaths, level, items, seconds per
+-- task, damage taken by source and the slowest tick. A stage shorter than 2 s is the same stage
+-- announced twice (airlock exit and the stage-start notification), not a new one.
+function gate.stage_turn()
+	local st, t = run.stage_stats, now()
+	if st and t - st.at < 2 and t >= st.at then return end
+	if st and RUNLOG.active() then
+		local hero = Heroes.GetLocal()
+		local items, tasks = {}, {}
+		for i = 0, 5 do
+			local it = hero and NPC.GetItemByIndex(hero, i)
+			if it then items[#items + 1] = Ability.GetName(it) end
+		end
+		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
+		RUNLOG.event("stage_end", {enc = st.enc, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
+			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
+			hurt = RUNLOG.take_hurt(8)})
+	end
+	run.stage_stats = {enc = run.encounter, at = t, deaths = 0, tasks = {}, think = 0}
+end
+
 -- full = a new stage (or game end) begins; otherwise only the clock/open state (entering the airlock)
 function gate.reset(why, full)
 	run.backstage_open, run.ten_left, run.timed_stage = false, nil, nil
@@ -53,6 +74,7 @@ function gate.reset(why, full)
 	end
 	log("gate reset:", why, full and "(full)" or "")
 	if full then
+		gate.stage_turn()
 		RUNLOG.event("stage", {why = why, enc = run.encounter, round = shared.round_num})
 		run.probe_due = {why = "stage_start", at = now() + 3}
 	end
@@ -62,7 +84,8 @@ end
 -- every HUD panel whose id or class mentions one of PROBE_WORDS, the game-mode entity fields that
 -- answer from PROBE_FIELDS, and the hero's matching modifiers. Goes to the run log as probe_hud;
 -- a probe identical to the previous one is logged as {same = true}.
-local PROBE_WORDS = {"star", "life", "lives", "heart", "medal", "score", "cog", "grade", "reward", "rank", "respawn"}
+local PROBE_WORDS = {"star", "life", "lives", "heart", "medal", "score", "cog", "grade", "reward", "rank", "respawn",
+	"victory", "defeat", "result"}
 local PROBE_FIELDS = {"m_nStars", "m_nStageStars", "m_nCurrentStars", "m_iStars", "m_nStarCount", "m_nLives",
 	"m_nLivesRemaining", "m_nBonusLives", "m_nTeamLives", "m_iLives", "m_nScore", "m_nStageScore", "m_nKills",
 	"m_nStageKills", "m_nCurrentRoundNumber", "m_nPhaseTimeLeft", "m_nPhase", "m_nCurrentStage", "m_nDifficulty",
@@ -583,15 +606,20 @@ function selfplay.OnUnitAnimation(data)
 end
 
 -- Debug ledger of what hurts us, by attacker and spell; printed with the beat and reset there.
+-- Damage taken, by attacker and spell: into the run log (deaths, stage summary) and the debug ledger.
 function selfplay.OnEntityHurt(data)
-	if not ui.debug:Get() or not data or not data.target or not data.damage then return end
+	local logging, debug = RUNLOG.active(), ui.debug:Get()
+	if not (logging or debug) or not data or not data.target or not data.damage then return end
 	local hero = Heroes.GetLocal()
 	if not hero or Entity.GetIndex(data.target) ~= Entity.GetIndex(hero) then return end
 	local src = data.source and Entity.IsNPC(data.source) and NPC.GetUnitName(data.source) or "?"
 	src = src:gsub("^npc_dota_", ""):gsub("^dark_carnival_", "")
 	local key = data.ability and (src .. "/" .. Ability.GetName(data.ability):gsub("^dark_carnival_", "")) or src
-	run.hurt = run.hurt or {}
-	run.hurt[key] = (run.hurt[key] or 0) + data.damage
+	if logging then RUNLOG.hurt(key, data.damage) end
+	if debug then
+		run.hurt = run.hurt or {}
+		run.hurt[key] = (run.hurt[key] or 0) + data.damage
+	end
 end
 
 function selfplay.OnPostReceivedNetMessage(msg)

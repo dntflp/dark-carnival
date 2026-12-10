@@ -189,6 +189,23 @@ function B.safe_dismiss_index(panel)
 	return opt0_danger and -1 or 0
 end
 
+-- the visible text of each EventOption, for the run log
+local function option_titles(panel)
+	local out = {}
+	each_child(panel, function(p)
+		local idx = tonumber((p:GetID() or ""):match("^EventOption(%d+)$"))
+		if not idx then return end
+		local words = {}
+		each_child(p, function(c)
+			local t = text_of(c)
+			if t and t ~= "" and #words < 3 then words[#words + 1] = t end
+		end)
+		out[#out + 1] = {i = idx, text = table.concat(words, " / "):sub(1, 90)}
+		return false
+	end)
+	return out
+end
+
 local function publish_npc_pick()
 	local now = os.clock()
 	if now < publish_next then return end
@@ -213,6 +230,11 @@ local function publish_npc_pick()
 	if text ~= published then
 		published = text
 		Config.WriteString("dc_shared", "npc_pick", text)
+		if text ~= "" and dialog then
+			pcall(function()
+				RUNLOG.event("npc_offer", {npc = dialog.npc, pick = tonumber(text:match(":(%-?%d+)$")), options = option_titles(panel)})
+			end)
+		end
 	end
 end
 

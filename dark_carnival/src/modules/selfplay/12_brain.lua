@@ -805,7 +805,8 @@ local function stage_step(hero)
 				clump_threat = clump_threat + (u.threat or u.weight or 1)
 			end
 		end
-		local door_camped = clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp
+		local door_camped = (clump_threat >= TUNE.rush.camp_threat and hp < TUNE.rush.camp_hp)
+			or clump_threat >= TUNE.rush.camp_crowd
 		-- Wide boss arenas can be 2500-4000u across: commit to the open exit when boss is dead or lane is clear,
 		-- but never into a camped doorway with hp already falling.
 		local boss_done = run.boss_killed or run.objectives.DefeatBoss == true
@@ -932,7 +933,8 @@ local function stage_step(hero)
 			else
 				anchor_pull = (in_danger and 0.24) or 0.08
 			end
-			local hurt = not flood and hp_now < 0.42
+			-- low HP: stop dragging toward the exit, unless the clock is out and nothing is on us
+			local hurt = hp_now < 0.42 and (not flood or cw > lim_s * 0.5)
 			-- Never truncate room reach 36s early on easy rooms! Only shrink when clock approaches `travel + buf`.
 			-- Once `flood` is active (or left <= 10), NEVER leave the exit path to chase creeps away from `hold`!
 			local shrink_t = in_danger and 18 or 11
@@ -1549,8 +1551,16 @@ local function selfplay_on_update_body()
 	-- run log: open the match file once, snapshot the black box, catch the moment we die
 	if ui.runlog:Get() and not RUNLOG.active() then
 		run.team = Entity.GetTeamNum(hero)
+		local settings = {}
+		for k, w in pairs(ui) do
+			local ok, v = pcall(function() return w:Get() end)
+			if ok and (type(v) == "boolean" or type(v) == "number") then settings[k] = v end
+		end
+		local ok_l, lobby = pcall(GameRules.GetLobbyObjectJson)
 		RUNLOG.begin({hero = NPC.GetUnitName(hero), version = DC_VERSION, profile = ui.profile:Get(),
-			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil})
+			difficulty = STATS.read_difficulty and STATS.read_difficulty() or nil, settings = settings,
+			difficulty_raw = ok_l and type(lobby) == "string" and tonumber(lobby:match('"custom_difficulty"%s*:%s*(%d+)')) or nil})
+		gate.stage_turn()
 	end
 	local alive = Entity.IsAlive(hero)
 	if RUNLOG.active() then
@@ -1563,6 +1573,7 @@ local function selfplay_on_update_body()
 				near = #fight.enemies(hero, p, 700), enc = run.encounter})
 		end
 		if run.was_alive and not alive then
+			if run.stage_stats then run.stage_stats.deaths = run.stage_stats.deaths + 1 end
 			RUNLOG.death({enc = run.encounter, round = shared.round_num, task = run.task})
 			pcall(gate.probe, "death")
 		end
@@ -1580,6 +1591,7 @@ local function selfplay_on_update_body()
 	end
 	if ext.check_auto_leave(hero, t) then return end
 	read_hud()
+	fight.verify_casts()
 	if run.probe_due and (t >= run.probe_due.at or run.probe_due.at - t > 60) then
 		local why = run.probe_due.why
 		run.probe_due = nil
@@ -1743,6 +1755,7 @@ local function selfplay_on_update_body()
 	end
 	local spent = (os.clock() - c0) * 1000
 	if spent > (run.think_ms or 0) then run.think_ms = spent end
+	if run.stage_stats and spent > run.stage_stats.think then run.stage_stats.think = spent end
 end
 
 function selfplay.OnUpdate()
@@ -1886,10 +1899,12 @@ function selfplay.OnGameEnd()
 	ext.release_camera()
 	fight.forget()
 	if RUNLOG.active() then
+		pcall(gate.probe, "match_end")
+		gate.stage_turn()
 		local ok_w, winner = pcall(GameRules.GetGameWinner)
 		RUNLOG.finish({round = shared.round_num, won = (ok_w and type(winner) == "number" and run.team ~= nil) and winner == run.team or nil})
 	end
-	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig = nil, nil, nil, nil, nil
+	run.team, run.was_alive, run.box_at, run.probe_due, run.probe_sig, run.stage_stats = nil, nil, nil, nil, nil, nil
 	-- game time restarts at 0 next match: forget every timer keyed on it
 	run.gather, run.gather_next, run.harvest, run.threat_report_at = nil, nil, nil, nil
 	run.task_log, run.task_since, run.task_committed, run.flap_logged_at = nil, nil, nil, nil

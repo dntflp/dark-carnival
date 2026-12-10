@@ -9,9 +9,15 @@ local fight_step, sustain
 -- the threat model fills shared.danger_at (nothing else in this script does) and reports enemy
 -- thinkers it doesn't know yet, so they can be registered as hazards
 threat.install()
-threat.on_unknown = function(modifier_name)
+threat.on_unknown = function(modifier_name, info)
 	log("threat: unknown enemy thinker", modifier_name)
-	RUNLOG.event("thinker", {modifier = modifier_name})
+	local ev = {modifier = modifier_name, enc = run.encounter}
+	for k, v in pairs(info or {}) do ev[k] = v end
+	RUNLOG.event("thinker", ev)
+end
+-- a cast order that never went off (cooldown didn't start): the target or the spell sits out a while
+fight.on_cast_fail = function(name, kind, target)
+	RUNLOG.event("cast_fail", {spell = name, kind = kind, target = target, enc = run.encounter})
 end
 -- every ultimate / long-cooldown AoE that goes out, with how many it caught
 fight.on_cast = function(name, kind, hits)
@@ -975,11 +981,12 @@ local function stack_step(hero, units, hp, exit_rush)
 				near[#near + 1] = u
 			end
 		end
-		if total < G.min_units or melee < total * G.melee_share then return false end
+		local need = fight.stack_need(ab)
+		if total < math.max(G.min_units, need or 0) or melee < total * G.melee_share then return false end
 		if shared.danger_at and shared.danger_at(hx, hy) > 0 then return false end
 		-- already tight: the cast gate takes it from here
 		local pack = threat.stacks(near, radius, 0, 1)[1]
-		if pack and pack.hits >= math.max(fight.STACK.min_hits, math.ceil(total * fight.STACK.share)) then return false end
+		if pack and pack.hits >= (need or math.max(fight.STACK.min_hits, math.ceil(total * fight.STACK.share))) then return false end
 		cx, cy = cx / total, cy / total
 		local away = math.atan(hy - cy, hx - cx)
 		local best_x, best_y, best_p
@@ -1009,6 +1016,7 @@ local function stack_step(hero, units, hp, exit_rush)
 		g.phase, g.since = "collapse", t
 	end
 	if t - g.since >= G.collapse_time then
+		RUNLOG.event("stack", {phase = "timeout", s = t - g.started})
 		run.gather, run.gather_next = nil, t + G.cooldown
 		return false
 	end

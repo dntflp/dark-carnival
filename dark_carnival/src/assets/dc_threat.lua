@@ -307,7 +307,19 @@ local function rebuild_hazards()
 						hazards[#hazards + 1] = {x = p.x, y = p.y, r = r}
 					elseif not reported[mn] and mn ~= "" then
 						reported[mn] = true
-						if T.on_unknown then T.on_unknown(mn) end
+						-- everything that helps register it later: its spell's radius, how long it lasts, who made it
+						local info = {}
+						pcall(function()
+							local ab = Modifier.GetAbility(m)
+							if ab then info.ability, info.radius = Ability.GetName(ab), special_radius(ab) end
+						end)
+						pcall(function() info.duration = Modifier.GetDuration(m) end)
+						pcall(function()
+							local c = Modifier.GetCaster(m)
+							info.caster = c and NPC.GetUnitName(c) or nil
+						end)
+						info.x, info.y = math.floor(p.x), math.floor(p.y)
+						if T.on_unknown then T.on_unknown(mn, info) end
 					end
 				end
 			else
