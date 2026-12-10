@@ -3,6 +3,22 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.2
+
+### Русский
+- Новое меню бота: группы «Основное», «Бой», «Задания», «Лут и выход с этапа», «Выход из матча»; обновления, совместимость и отладка — во вкладке «Сервис»
+- Профиль поведения вместо «Стиля боя»: Осторожный / Сбалансированный / Фарм (по умолчанию — как раньше)
+- Билды героев пересобраны по свежей статистике (44 793 матча вместо 22 388)
+- Статистика сборок качается из своего зеркала, оригинальный репозиторий — запасной
+- Перенесённые пункты меню один раз вернутся к значениям по умолчанию
+
+### English
+- New bot menu: General, Combat, Objectives, Loot & Stage Exit, Leaving the Match groups; updates, compatibility and debug move to a Service tab
+- Behaviour profile replaces Combat Style: Careful / Balanced / Farm (the default plays as before)
+- Hero builds rebuilt from fresh stats (44,793 matches instead of 22,388)
+- Build stats download from our own mirror, with the original repo as the fallback
+- Settings of moved menu entries return to their defaults once
+
 ## 0.1.0-beta
 
 ### Русский

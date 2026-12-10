@@ -1,30 +1,24 @@
 {
-  "version": "0.1.0-beta",
-  "tag": "dark-carnival-v0.1.0-beta",
+  "version": "0.1.0-beta.2",
+  "tag": "dark-carnival-v0.1.0-beta.2",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1335004,
-  "adler32": 4069688532,
+  "size": 1338489,
+  "adler32": 1551722329,
   "date": "2026-12-10",
   "notes": {
     "ru": [
-      "Стак и ульт: ульт и большие AoE ждут плотный стак крипов, бот сам стягивает милишников в кучу и бьёт в центр",
-      "Noxious Plague и похожие ульты на цель летят в центр стака, а не в текущую цель",
-      "Новая модель угроз: прогноз движения мобов (бот сам меряет точность), поле давления для кайта, зоны опасности",
-      "Дочистка перед выходом: после открытия ворот бот добивает мобов и собирает лут (лимит в меню)",
-      "Ульт больше не тянет к выходу на этапе с живым боссом",
-      "Ошибки больше не скрываются: пишутся в лог со счётчиком; упавший модуль отключается, остальные работают",
-      "Свой обновлятор: «Что нового» в меню, проверка контрольной суммы, кнопка «Откатить»; автоустановка выключена по умолчанию",
-      "Быстрее: один снимок списка сущностей на тик вместо десятков полных переборов"
+      "Новое меню бота: группы «Основное», «Бой», «Задания», «Лут и выход с этапа», «Выход из матча»; обновления, совместимость и отладка — во вкладке «Сервис»",
+      "Профиль поведения вместо «Стиля боя»: Осторожный / Сбалансированный / Фарм (по умолчанию — как раньше)",
+      "Билды героев пересобраны по свежей статистике (44 793 матча вместо 22 388)",
+      "Статистика сборок качается из своего зеркала, оригинальный репозиторий — запасной",
+      "Перенесённые пункты меню один раз вернутся к значениям по умолчанию"
     ],
     "en": [
-      "Stack & Burst: ultimates and big AoE spells wait for a tight pack, the bot pulls melee creeps together and hits the middle",
-      "Noxious Plague and similar unit-target ultimates land in the middle of the pack, not on the current target",
-      "New threat model: enemy motion prediction (the bot measures its own accuracy), a pressure field for kiting, hazard zones",
-      "Clear Before Exit: once the gate opens the bot finishes the mobs and picks up loot (time limit in the menu)",
-      "No more drifting toward the exit while a killable boss is alive",
-      "Errors are no longer hidden: logged with a counter; a module that fails to load is disabled, the rest keep working",
-      "Own updater: \"What's new\" in the menu, checksum verification, a \"Roll back\" button; auto-install is off by default",
-      "Faster: one entity snapshot per tick instead of dozens of full scans"
+      "New bot menu: General, Combat, Objectives, Loot & Stage Exit, Leaving the Match groups; updates, compatibility and debug move to a Service tab",
+      "Behaviour profile replaces Combat Style: Careful / Balanced / Farm (the default plays as before)",
+      "Hero builds rebuilt from fresh stats (44,793 matches instead of 22,388)",
+      "Build stats download from our own mirror, with the original repo as the fallback",
+      "Settings of moved menu entries return to their defaults once"
     ]
   }
 }
