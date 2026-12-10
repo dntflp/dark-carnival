@@ -1,28 +1,24 @@
 {
-  "version": "0.1.0-beta.10",
-  "tag": "dark-carnival-v0.1.0-beta.10",
+  "version": "0.1.0-beta.11",
+  "tag": "dark-carnival-v0.1.0-beta.11",
   "file": "dark_carnival/dark_carnival.lua",
-  "size": 1388394,
-  "adler32": 3661171652,
-  "date": "2026-12-10",
+  "size": 1391457,
+  "adler32": 1995760700,
+  "date": "2026-12-11",
   "notes": {
     "ru": [
-      "Бот сам выходит из опасных зон: раньше он ждал, что его выведет уклонятор Umbrella, а тот не знает спелов карнавала (пироги катапульт, удары клоунов, лужи, колесо Cogliacci)",
-      "Зоны берутся из радиуса самого спела, а для известных зон без радиуса — из таблицы; замах прицельного спела (волна, линия) — полоса перед врагом",
-      "Здоровье оценивается с учётом входящего урона: если пачка снимает 60% за две секунды, бот отходит сразу, а не на 40%",
-      "На низком HP бот выходит из боя и держится в стороне, пока не подлечится (не дольше 8 с); порог зависит от профиля",
-      "Не лутает, пока по нему идёт сильный урон",
-      "Журнал: жизни читаются у портретов, а не в лавке; итоги раунда со звёздами записываются каждый раунд; этапы подписаны своим именем; видно, какая задача тормозит",
-      "Анализатор отделяет смерти бота от смертей, когда игрок вёл героя сам"
+      "Бот выходит из зоны и тогда, когда уклоняется доджер Umbrella: если доджер водит героя внутри известной зоны, бот забирает управление и выходит сам",
+      "На низком HP бот отходит и от урона издалека (бомбы, пушки, разряды), а не только когда рядом милишники",
+      "Не идёт на босса или кастера с HP ниже 40% (порог зависит от профиля), сначала подлечивается",
+      "Новые зоны: удар гаолера, сеть Наги, разряд и взрыв элиток; паутина Бруды зоной не считается",
+      "Журнал: каждый удар на пятую часть HP и больше записывается вместе с тем, что было вокруг, — чтобы узнать зоны, которых бот пока не видит (колесо Cogliacci)"
     ],
     "en": [
-      "The bot steps out of hazard zones itself: before, it waited for Umbrella's Dodger, which doesn't know the carnival's spells (catapult pies, clown smashes, pools, Cogliacci's wheel)",
-      "A zone takes its spell's own radius, else a table entry for known zones with no readable radius; an aimed spell being wound up (a wave, a line) is a strip in front of the enemy",
-      "Health is judged with the damage coming in: when a pack takes 60% in two seconds the bot backs off at once, not at 40%",
-      "At low health the bot leaves the fight and keeps away until healed a bit (8 s at most); the line depends on the profile",
-      "No looting while taking heavy damage",
-      "Run log: lives are read under the portraits, not in the shop; the round summary with its stars is logged every round; stages carry their own name; the slow task is shown",
-      "The analyzer tells the bot's own deaths from those with the player steering"
+      "The bot steps out of a hazard even while Umbrella's Dodger is dodging: when the Dodger keeps the hero inside a known zone, the bot takes over and walks out",
+      "At low health the bot backs off from damage at range too (bombs, cannons, shocks), not only with melee around",
+      "It doesn't walk into a boss or a caster under 40% health (the line depends on the profile); it heals up first",
+      "New zones: the gaoler's smash, Naga's net, the elites' shock and blast; Broodmother's web is not a zone",
+      "Run log: every hit of a fifth of health or more is logged with what stood around, to learn the zones the bot can't see yet (Cogliacci's wheel)"
     ]
   }
 }
