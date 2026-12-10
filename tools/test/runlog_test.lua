@@ -103,8 +103,19 @@ RL.probe()
 check("probe: posts a probe event", sent[#sent].opts.data:find('"t":"probe"', 1, true) ~= nil)
 check("probe: shows the answer", RL.status and RL.status:find("HTTP 201", 1, true) ~= nil, RL.status)
 FS[dir .. "dc_runs_endpoint.txt"] = nil
+local n_sent = #sent
 RL.probe()
-check("probe without the file names the full path", RL.status and RL.status:find(dir .. "dc_runs_endpoint.txt", 1, true) ~= nil, RL.status)
+check("probe without the file creates it (full path in the status)", FS[dir .. "dc_runs_endpoint.txt"] ~= nil
+	and RL.status and RL.status:find(dir .. "dc_runs_endpoint.txt", 1, true) ~= nil, RL.status)
+check("probe without the file sends nothing", #sent == n_sent)
+local tpl = FS[dir .. "dc_runs_endpoint.txt"] or ""
+check("template explains itself, every line a comment", tpl:find("http://192.168.2.51:8797", 1, true) and not tpl:find("\n[^#]"), tpl)
+check("the example in the template is not taken as the address", RL.endpoint() == nil and select(2, RL.endpoint()) == "no_url")
+RL.probe()
+check("second press: says the address is missing, keeps the file", RL.status and RL.status:find("http://192.168.2.51:8797", 1, true) ~= nil and FS[dir .. "dc_runs_endpoint.txt"] == tpl, RL.status)
+FS[dir .. "dc_runs_endpoint.txt"] = tpl .. "http://10.0.0.5:8797\n"
+check("address under the comments is read", RL.endpoint() == "http://10.0.0.5:8797", RL.endpoint())
+FS[dir .. "dc_runs_endpoint.txt"] = nil
 -- files the way Windows makes them
 FS[dir .. "dc_runs_endpoint.txt"] = "\239\187\191http://192.168.2.51:8797\r\n"
 check("endpoint: UTF-8 BOM (Notepad)", RL.endpoint() == "http://192.168.2.51:8797", RL.endpoint())

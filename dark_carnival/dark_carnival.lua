@@ -5634,7 +5634,8 @@ __loaders["assets.dc_runlog"] = function()
 --
 -- Upload (optional): when assets\data\dc_runs_endpoint.txt holds a URL (e.g. http://192.168.2.51:8797)
 -- finished files are POSTed to <url>/runs (server/receiver.py), one at a time, retried later on
--- network errors. No file, no upload. Logs carry the local hero and the run's events only: no Steam
+-- network errors. No file, no upload; the menu's test button creates the file (lines starting with
+-- # are ignored) for the address to be written in. Logs carry the local hero and the run's events only: no Steam
 -- id, no player names; X-Install-Id is a random id made once per install.
 --
 -- Event types: match_start, stage, gate, harvest, stack, cast, death (with the black box: the last
@@ -5662,10 +5663,16 @@ local LT = ru and {
 	sent = "отправлен %s (в очереди %d)", dropped = "сервер отклонил %s: HTTP %d",
 	failed = "не отправилось (HTTP %s), повтор через %d мин", sending = "отправляю тест на %s ...",
 	test = "тест: HTTP %d %s", no_file = "нет файла %s", no_url = "в %s нет адреса вида http://192.168.2.51:8797",
+	created = "создал %s — впиши в него адрес и нажми ещё раз",
+	template = "# Dark Carnival: куда отправлять журналы забегов (сервер из server/receiver.py).\n"
+		.. "# Впиши адрес строкой ниже, например http://192.168.2.51:8797 . Строки с # не читаются.\n",
 } or {
 	sent = "sent %s (%d left)", dropped = "server refused %s: HTTP %d",
 	failed = "send failed (HTTP %s), retry in %d min", sending = "sending a test to %s ...",
 	test = "test: HTTP %d %s", no_file = "no file %s", no_url = "%s holds no address like http://192.168.2.51:8797",
+	created = "created %s: put the address in it and press again",
+	template = "# Dark Carnival: where to send run logs (the server in server/receiver.py).\n"
+		.. "# Write the address on a line below, e.g. http://192.168.2.51:8797 . Lines starting with # are ignored.\n",
 }
 
 --#region JSON
@@ -5859,9 +5866,13 @@ function RL.endpoint()
 	end
 	if not text then return nil, "no_file", dir .. ENDPOINT_FILE end
 	text = text:gsub("^\239\187\191", ""):gsub("^\255\254", ""):gsub("^\254\255", ""):gsub("\0", "")
-	local url = text:match("(https?://[%w%.%-:%[%]]+)")
-	if not url then return nil, "no_url", dir .. name end
-	return url
+	for line in text:gmatch("[^\r\n]+") do
+		if not line:match("^%s*#") then
+			local url = line:match("(https?://[%w%.%-:%[%]]+)")
+			if url then return url end
+		end
+	end
+	return nil, "no_url", dir .. name
 end
 
 -- POST one body; done(code) with the HTTP status (0 when nothing came back)
@@ -5909,6 +5920,17 @@ end
 -- the menu's test button: a tiny log straight to the endpoint, the answer goes to the status line
 function RL.probe()
 	local url, why, path = RL.endpoint()
+	if not url and why == "no_file" then
+		-- pressing the test button is asking for it: make the file, in the right place and encoding
+		local ok, f = pcall(io.open, path, "wb")
+		if ok and f then
+			f:write(LT.template)
+			f:close()
+			show(string.format(LT.created, path))
+			if Log and Log.Write then Log.Write("[DarkCarnival runlog] " .. RL.status) end
+			return
+		end
+	end
 	if not url then
 		show(string.format(LT[why], path))
 		if Log and Log.Write then Log.Write("[DarkCarnival runlog] " .. RL.status) end
