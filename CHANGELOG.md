@@ -3,6 +3,22 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.7
+
+### Русский
+- Ульт Веномансера (Noxious Plague) — только в 10+ врагов или по боссу; стак собирается под это правило
+- Каст проверяется: если приказ не сработал, бот не долбит ту же цель снова (было 24 «каста» в пустоту на Cogliacci)
+- Общий порог стака мягче: 4 моба или 45% врагов рядом вместо 60%
+- С низким HP под давлением бот больше не тянется к выходу через толпу; в огромную толпу у двери не лезет даже с полным HP
+- Журнал: итог каждого этапа (время, смерти, уровень, предметы, на что ушло время, кто сколько нанёс урона), урон перед смертью, сорвавшиеся касты, варианты у NPC, настройки и сложность из лобби, радиусы неизвестных опасных зон
+
+### English
+- Venomancer's ultimate (Noxious Plague) only into 10+ enemies or at a boss; gathers follow that rule
+- Casts are checked: an order that didn't go off isn't repeated on the same target (24 empty "casts" at Cogliacci before)
+- The general pack rule is softer: 4 creeps or 45% of the enemies around instead of 60%
+- With low HP under pressure the bot no longer drags toward the exit through a crowd; it doesn't rush into a huge crowd at the door even at full HP
+- Run log: a summary of every stage (time, deaths, level, items, where the time went, damage by source), damage before each death, failed casts, NPC options, settings and lobby difficulty, radii of unknown hazard zones
+
 ## 0.1.0-beta.6
 
 ### Русский
