@@ -3,6 +3,16 @@
 Each section feeds the release: `tools/release.py <version>` reads the "Русский" and "English" lists
 into `latest.json` (shown in the script's "What's new") and into the GitHub Release.
 
+## 0.1.0-beta.8
+
+### Русский
+- Журнал матча закрывается и отправляется, даже если игру покинули с экрана итогов (быстрый выход): раньше он оставался открытым, и следующий матч дописывался в тот же неотправленный файл
+- Каждый матч — свой журнал: смена матча определяется по его ID и по игровому времени
+
+### English
+- The match log is closed and sent even when the game is left from the result screen (fast leave): before, it stayed open and the next match was appended to the same unsent file
+- Every match gets its own log: a new match is told by its id and by the game clock
+
 ## 0.1.0-beta.7
 
 ### Русский
