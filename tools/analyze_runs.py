@@ -22,6 +22,7 @@ PROFILES = {0: "Careful", 1: "Balanced", 2: "Farm"}
 def load(paths, since):
     runs = []
     files = []
+    seen = set()
     for p in paths:
         p = Path(p)
         files += sorted(p.rglob("*.jsonl")) if p.is_dir() else [p]
@@ -36,7 +37,9 @@ def load(paths, since):
                 continue
             if isinstance(ev, dict) and isinstance(ev.get("t"), str):
                 events.append(ev)
-        if any(e["t"] != "probe" for e in events):
+        first = json.dumps(events[0], sort_keys=True) if events else ""
+        if any(e["t"] != "probe" for e in events) and first not in seen:
+            seen.add(first)  # the same match sent twice (by hand and by the script) counts once
             runs.append({"file": f, "events": events})
     return runs
 

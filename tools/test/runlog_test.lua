@@ -22,6 +22,11 @@ check("encode object with sorted keys", E({t = "x", gt = 1.5, a = {b = 2}}) == '
 check("encode empty table", E({}) == "{}")
 check("encode functions -> null", E({f = print}) == '{"f":null}')
 
+check("clip keeps short text", RL.clip("abc", 10) == "abc")
+check("clip never cuts a Cyrillic letter", RL.clip("МАКСИМУМ", 5) == "МА", RL.clip("МАКСИМУМ", 5))
+check("clip at a character boundary", RL.clip("МАКСИМУМ", 4) == "МА")
+check("clip a 3-byte character", RL.clip("a€b", 3) == "a", RL.clip("a€b", 3))
+
 -- ---------- recording ----------
 local dir = RL.dir
 check("files go next to the stats cache", dir == "C:/umbrella\\assets\\data\\", dir)

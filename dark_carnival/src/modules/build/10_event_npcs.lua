@@ -200,7 +200,7 @@ local function option_titles(panel)
 			local t = text_of(c)
 			if t and t ~= "" and #words < 3 then words[#words + 1] = t end
 		end)
-		out[#out + 1] = {i = idx, text = table.concat(words, " / "):sub(1, 90)}
+		out[#out + 1] = {i = idx, text = RUNLOG.clip(table.concat(words, " / "), 90)}
 		return false
 	end)
 	return out

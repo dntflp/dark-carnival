@@ -94,6 +94,19 @@ local function encode(v, depth)
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 RL.encode = encode
+
+-- at most n bytes without cutting a UTF-8 character in half (a cut Cyrillic letter made the whole
+-- log invalid and the receiver refused it)
+function RL.clip(s, n)
+	s = tostring(s or "")
+	if #s <= n then return s end
+	s = s:sub(1, n)
+	return (s:gsub("[\192-\255][\128-\191]*$", function(tail)
+		local lead = tail:byte(1)
+		local need = lead >= 240 and 4 or lead >= 224 and 3 or 2
+		return #tail >= need and tail or ""
+	end))
+end
 --#endregion
 
 --#region Files

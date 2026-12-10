@@ -3185,13 +3185,35 @@ local pending = {}   -- ability entindex -> {ability, at, wait, kind, hits, targ
 local failed_on = {} -- "ability entindex:target entindex" -> game time until it may try again
 fight.on_cast_fail = nil
 
+local function charges_of(ability)
+	local ok, c = pcall(Ability.GetCurrentCharges, ability)
+	return ok and type(c) == "number" and c or nil
+end
+
 local function issued(ability, kind, hits, target)
-	if (Ability.GetCooldownLength(ability) or 0) <= 0 then
+	if (Ability.GetCooldownLength(ability) or 0) <= 0 and not charges_of(ability) then
 		report_cast(ability, kind, hits)
 		return
 	end
+	local caster = Heroes.GetLocal()
 	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
-		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE}
+		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE,
+		charges = charges_of(ability), caster = caster, mana = caster and NPC.GetMana(caster) or nil,
+		cost = Ability.GetManaCost(ability) or 0}
+end
+
+-- the order went out: cooldown started, a charge was used, or the mana for it was spent
+local function went_off(p)
+	local ok, cd = pcall(Ability.GetCooldown, p.ability)
+	if not ok then return nil end
+	if (cd or 0) > 0 then return true end
+	local c = charges_of(p.ability)
+	if p.charges and c and c < p.charges then return true end
+	if p.caster and p.mana and p.cost > 0 then
+		local ok_m, m = pcall(NPC.GetMana, p.caster)
+		if ok_m and m and m <= p.mana - p.cost * 0.9 then return true end
+	end
+	return false
 end
 
 local function target_failed(ability, npc)
@@ -3202,11 +3224,11 @@ end
 function fight.verify_casts()
 	local t = GameRules.GetGameTime()
 	for key, p in pairs(pending) do
-		local ok, cd = pcall(Ability.GetCooldown, p.ability)
-		if ok and (cd or 0) > 0 then
+		local off = went_off(p)
+		if off then
 			pending[key] = nil
 			report_cast(p.ability, p.kind, p.hits)
-		elseif not ok or t < p.at then
+		elseif off == nil or t < p.at then
 			pending[key] = nil -- ability gone, or a new match
 		elseif t - p.at > p.wait then
 			pending[key] = nil
@@ -5513,12 +5535,13 @@ function M.load_hero(npc)
 	end)
 end
 
--- The lobby carries the difficulty the party picked; replays count it from 1 (Clown).
+-- The lobby carries the difficulty the party picked, counted from 1 (Clown) like the replay stats.
+-- (It used to be shifted by one: run logs showed lobby 1 on Clown and 2 on Joker.)
 function M.read_difficulty()
 	if M.difficulty then return M.difficulty end
 	local ok, raw = pcall(GameRules.GetLobbyObjectJson)
 	local level = ok and type(raw) == "string" and tonumber(raw:match('"custom_difficulty"%s*:%s*(%d+)'))
-	if level then M.difficulty = tostring(level + 1) end
+	if level then M.difficulty = tostring(level) end
 	return M.difficulty
 end
 
@@ -5845,6 +5868,19 @@ local function encode(v, depth)
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 RL.encode = encode
+
+-- at most n bytes without cutting a UTF-8 character in half (a cut Cyrillic letter made the whole
+-- log invalid and the receiver refused it)
+function RL.clip(s, n)
+	s = tostring(s or "")
+	if #s <= n then return s end
+	s = s:sub(1, n)
+	return (s:gsub("[\192-\255][\128-\191]*$", function(tail)
+		local lead = tail:byte(1)
+		local need = lead >= 240 and 4 or lead >= 224 and 3 or 2
+		return #tail >= need and tail or ""
+	end))
+end
 --#endregion
 
 --#region Files
@@ -7719,7 +7755,7 @@ function gate.stage_turn()
 			if it then items[#items + 1] = Ability.GetName(it) end
 		end
 		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
-		RUNLOG.event("stage_end", {enc = st.enc, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
+		RUNLOG.event("stage_end", {enc = st.enc ~= "" and st.enc or run.encounter, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
 			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
 			hurt = RUNLOG.take_hurt(8)})
 	end
@@ -7777,7 +7813,7 @@ function gate.probe(why)
 			for i = 1, math.min(#classes, 8) do cls[i] = tostring(classes[i]) end
 			local ok_t, text = pcall(p.GetText, p)
 			local ok_v, vis = pcall(p.IsVisible, p)
-			panels[#panels + 1] = {id = id, cls = cls, text = ok_t and type(text) == "string" and text:sub(1, 40) or nil,
+			panels[#panels + 1] = {id = id, cls = cls, text = ok_t and type(text) == "string" and RUNLOG.clip(text, 40) or nil,
 				vis = ok_v and vis or nil, path = path:sub(-80)}
 		end
 		local ok_n, n = pcall(p.GetChildCount, p)
@@ -27508,7 +27544,7 @@ local function option_titles(panel)
 			local t = text_of(c)
 			if t and t ~= "" and #words < 3 then words[#words + 1] = t end
 		end)
-		out[#out + 1] = {i = idx, text = table.concat(words, " / "):sub(1, 90)}
+		out[#out + 1] = {i = idx, text = RUNLOG.clip(table.concat(words, " / "), 90)}
 		return false
 	end)
 	return out

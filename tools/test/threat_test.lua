@@ -318,7 +318,42 @@ check("plague: 3 and no boss -> held", fight.cast_spell(P3, ctx_for(pack_at(400,
 fight.STACK.enabled = false
 check("Stack & Burst off: plague as before", fight.cast_spell(P3, ctx_for(pack_at(400, 0, 3))) == true)
 fight.STACK.enabled = true
+-- spells on charges (Plague Ward) and spells that only show in the mana pool count as cast
+local W = new_ult(16, 0, 600)
+W.name, W.ult = "venomancer_plague_ward_dc", false
+W.specials = {radius = 200}
+local charges = {[W] = 3}
+Ability.GetCurrentCharges = function(a) return charges[a] end
+Ability.GetCooldownLength = function() return 8 end
+local function fails_of(name) local n = 0 for _, f in ipairs(fails_log) do if f.name == name then n = n + 1 end end return n end
+GAME_TIME = 8500
+check("ward: cast", fight.cast_spell(W, ctx_for(pack_at(300, 0, 3))) == true)
+charges[W] = 2
+GAME_TIME = GAME_TIME + 1.5
+fight.verify_casts()
+check("ward: a used charge counts as cast", fails_of("venomancer_plague_ward_dc") == 0, fails_of("venomancer_plague_ward_dc"))
+local M = new_ult(16, 0, 600)
+M.name, M.ult = "some_nuke", false
+Ability.GetManaCost = function(a) return a == M and 100 or 0 end
+local mana = 500
+NPC.GetMana = function() return mana end
+GAME_TIME = 8600
+check("nuke: cast", fight.cast_spell(M, ctx_for(pack_at(300, 0, 3))) == true)
+mana = 400
+GAME_TIME = GAME_TIME + 1.5
+fight.verify_casts()
+check("nuke: spent mana counts as cast", fails_of("some_nuke") == 0, fails_of("some_nuke"))
+Ability.GetCurrentCharges = function() return nil end
+Ability.GetManaCost = function() return 0 end
+NPC.GetMana = function() return 500 end
+Ability.GetCooldownLength = function() return 60 end
 Ability.GetCooldown = function() return 0 end
+
+-- difficulty: the lobby counts from 1 like the stats (1 = Clown, 2 = Joker)
+local STATS = __require("assets.dc_stats")
+STATS.difficulty = nil
+GameRules.GetLobbyObjectJson = function() return '{"custom_difficulty": 2, "x": 1}' end
+check("difficulty: lobby 2 is stats key 2", STATS.read_difficulty() == "2", STATS.read_difficulty())
 
 print(string.format("THREAT TESTS: %d passed, %d failed", passes, fails))
 FAILS = (FAILS or 0) + fails

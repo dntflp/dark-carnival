@@ -228,12 +228,13 @@ function M.load_hero(npc)
 	end)
 end
 
--- The lobby carries the difficulty the party picked; replays count it from 1 (Clown).
+-- The lobby carries the difficulty the party picked, counted from 1 (Clown) like the replay stats.
+-- (It used to be shifted by one: run logs showed lobby 1 on Clown and 2 on Joker.)
 function M.read_difficulty()
 	if M.difficulty then return M.difficulty end
 	local ok, raw = pcall(GameRules.GetLobbyObjectJson)
 	local level = ok and type(raw) == "string" and tonumber(raw:match('"custom_difficulty"%s*:%s*(%d+)'))
-	if level then M.difficulty = tostring(level + 1) end
+	if level then M.difficulty = tostring(level) end
 	return M.difficulty
 end
 

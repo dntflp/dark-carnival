@@ -749,13 +749,35 @@ local pending = {}   -- ability entindex -> {ability, at, wait, kind, hits, targ
 local failed_on = {} -- "ability entindex:target entindex" -> game time until it may try again
 fight.on_cast_fail = nil
 
+local function charges_of(ability)
+	local ok, c = pcall(Ability.GetCurrentCharges, ability)
+	return ok and type(c) == "number" and c or nil
+end
+
 local function issued(ability, kind, hits, target)
-	if (Ability.GetCooldownLength(ability) or 0) <= 0 then
+	if (Ability.GetCooldownLength(ability) or 0) <= 0 and not charges_of(ability) then
 		report_cast(ability, kind, hits)
 		return
 	end
+	local caster = Heroes.GetLocal()
 	pending[Entity.GetIndex(ability)] = {ability = ability, at = GameRules.GetGameTime(), kind = kind, hits = hits,
-		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE}
+		target = target, wait = (Ability.GetCastPoint(ability, true) or 0) + VERIFY_GRACE,
+		charges = charges_of(ability), caster = caster, mana = caster and NPC.GetMana(caster) or nil,
+		cost = Ability.GetManaCost(ability) or 0}
+end
+
+-- the order went out: cooldown started, a charge was used, or the mana for it was spent
+local function went_off(p)
+	local ok, cd = pcall(Ability.GetCooldown, p.ability)
+	if not ok then return nil end
+	if (cd or 0) > 0 then return true end
+	local c = charges_of(p.ability)
+	if p.charges and c and c < p.charges then return true end
+	if p.caster and p.mana and p.cost > 0 then
+		local ok_m, m = pcall(NPC.GetMana, p.caster)
+		if ok_m and m and m <= p.mana - p.cost * 0.9 then return true end
+	end
+	return false
 end
 
 local function target_failed(ability, npc)
@@ -766,11 +788,11 @@ end
 function fight.verify_casts()
 	local t = GameRules.GetGameTime()
 	for key, p in pairs(pending) do
-		local ok, cd = pcall(Ability.GetCooldown, p.ability)
-		if ok and (cd or 0) > 0 then
+		local off = went_off(p)
+		if off then
 			pending[key] = nil
 			report_cast(p.ability, p.kind, p.hits)
-		elseif not ok or t < p.at then
+		elseif off == nil or t < p.at then
 			pending[key] = nil -- ability gone, or a new match
 		elseif t - p.at > p.wait then
 			pending[key] = nil

@@ -74,10 +74,8 @@ def rate_ok(ip):
 
 def valid_log(body):
     """the body as text when it is a run log, else None"""
-    try:
-        text = body.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    # a bad byte (a cut multi-byte character) costs that character, not the whole log
+    text = body.decode("utf-8", errors="replace")
     lines = [l for l in text.splitlines() if l.strip()]
     if not lines or len(lines) > MAX_LINES:
         return None

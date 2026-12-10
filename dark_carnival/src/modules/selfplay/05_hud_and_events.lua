@@ -58,7 +58,7 @@ function gate.stage_turn()
 			if it then items[#items + 1] = Ability.GetName(it) end
 		end
 		for k, v in pairs(st.tasks) do tasks[k] = math.floor(v * 10 + 0.5) / 10 end
-		RUNLOG.event("stage_end", {enc = st.enc, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
+		RUNLOG.event("stage_end", {enc = st.enc ~= "" and st.enc or run.encounter, s = t - st.at, deaths = st.deaths, items = items, tasks = tasks,
 			level = hero and NPC.GetCurrentLevel(hero) or nil, think_ms = math.floor(st.think * 10 + 0.5) / 10,
 			hurt = RUNLOG.take_hurt(8)})
 	end
@@ -116,7 +116,7 @@ function gate.probe(why)
 			for i = 1, math.min(#classes, 8) do cls[i] = tostring(classes[i]) end
 			local ok_t, text = pcall(p.GetText, p)
 			local ok_v, vis = pcall(p.IsVisible, p)
-			panels[#panels + 1] = {id = id, cls = cls, text = ok_t and type(text) == "string" and text:sub(1, 40) or nil,
+			panels[#panels + 1] = {id = id, cls = cls, text = ok_t and type(text) == "string" and RUNLOG.clip(text, 40) or nil,
 				vis = ok_v and vis or nil, path = path:sub(-80)}
 		end
 		local ok_n, n = pcall(p.GetChildCount, p)
