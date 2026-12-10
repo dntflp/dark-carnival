@@ -9,7 +9,6 @@ bullet lists. The tag is pushed before main: latest.json (on main) must never na
 isn't on GitHub yet, or every updater would try to download a file that doesn't exist.
 """
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -129,10 +128,7 @@ def main():
     MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     run("git", "add", str(HEADER.relative_to(REPO_ROOT)), BUNDLE_REL, "latest.json", "CHANGELOG.md")
-    message = "Release %s\n\n%s" % (label(version), notes_md)
-    if os.environ.get("RELEASE_TRAILER"):  # e.g. a Co-Authored-By line
-        message += "\n\n" + os.environ["RELEASE_TRAILER"]
-    run("git", "commit", "-m", message)
+    run("git", "commit", "-m", "Release %s\n\n%s" % (label(version), notes_md))
     run("git", "tag", "-a", tag, "-m", "Dark Carnival " + label(version))
     if not push:
         print("\nprepared %s locally. Publish with: python3 tools/release.py %s --push" % (tag, version))
@@ -142,10 +138,24 @@ def main():
     return 0
 
 
+def origin_repo():
+    # gh guesses the repo when there are several remotes (and picks "upstream" first): name it
+    url = run("git", "remote", "get-url", "origin", capture=True).strip()
+    m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", url)
+    if not m:
+        die("origin is not a GitHub remote: " + url)
+    return m.group(1)
+
+
 def publish(version, tag, notes_md):
+    repo = origin_repo()
     run("git", "push", "origin", tag)
     run("git", "push", "origin", "main")
-    cmd = ["gh", "release", "create", tag, BUNDLE_REL, "--title", "Dark Carnival " + label(version), "--notes", notes_md]
+    if run("gh", "release", "list", "--repo", repo, "--json", "tagName", "--jq", ".[].tagName", capture=True).split().count(tag):
+        print("release: GitHub Release %s already exists" % tag)
+        return
+    cmd = ["gh", "release", "create", tag, BUNDLE_REL, "--repo", repo, "--verify-tag",
+           "--title", "Dark Carnival " + label(version), "--notes", notes_md]
     if VERSION_RE.match(version).group(4):
         cmd.append("--prerelease")
     run(*cmd)
