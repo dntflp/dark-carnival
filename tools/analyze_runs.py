@@ -70,7 +70,10 @@ def report(runs):
         ev = r["events"]
         start, end = first(ev, "match_start") or {}, first(ev, "match_end") or {}
         hero = str(start.get("hero", "?")).replace("npc_dota_hero_", "")
-        key = (hero, PROFILES.get(start.get("profile"), "?"), start.get("difficulty") or "?")
+        diff = str(start.get("difficulty") or "?")
+        if start.get("difficulty_raw") is not None:
+            diff += " (lobby %s)" % start["difficulty_raw"]
+        key = (hero, PROFILES.get(start.get("profile"), "?"), diff)
         g = groups[key]
         g["runs"] += 1
         if end.get("reason") == "interrupted" or not end:
@@ -118,6 +121,41 @@ def report(runs):
             out.append("- HP lost over the last 10 s: avg %d%%" % round(100 * sum(drop) / len(drop)))
         out.append("- burst deaths (over 50%% HP three seconds before): %d of %d" % (fast, len(deaths)))
         out.append("")
+        killers, dmg = Counter(), Counter()
+        for d in deaths:
+            hurt = d.get("hurt") or []
+            if hurt:
+                killers[hurt[0].get("src", "?")] += 1
+            for h in hurt:
+                dmg[h.get("src", "?")] += h.get("dmg", 0)
+        if killers:
+            out.append(table([(k, killers[k], dmg[k]) for k, _ in top(killers)],
+                             ["biggest damage source in the last 10 s", "deaths", "damage"]))
+            out.append("")
+
+    # --- stages (stage_end)
+    ends = [e for r in runs for e in r["events"] if e["t"] == "stage_end"]
+    if ends:
+        by = defaultdict(lambda: {"n": 0, "s": [], "deaths": 0, "think": 0, "tasks": Counter(), "hurt": Counter()})
+        for e in ends:
+            d = by[str(e.get("enc") or "?")]
+            d["n"] += 1
+            if isinstance(e.get("s"), (int, float)):
+                d["s"].append(e["s"])
+            d["deaths"] += e.get("deaths") or 0
+            d["think"] = max(d["think"], e.get("think_ms") or 0)
+            for k, v in (e.get("tasks") or {}).items():
+                d["tasks"][k] += v
+            for h in e.get("hurt") or []:
+                d["hurt"][h.get("src", "?")] += h.get("dmg", 0)
+        rows = []
+        for enc, d in sorted(by.items(), key=lambda kv: -kv[1]["deaths"]):
+            total = sum(d["tasks"].values()) or 1
+            share = ", ".join("%s %d%%" % (k, round(100 * v / total)) for k, v in d["tasks"].most_common(3))
+            rows.append((enc, d["n"], "%.0f" % (sum(d["s"]) / len(d["s"])) if d["s"] else "-", d["deaths"], share,
+                         ", ".join(k for k, _ in d["hurt"].most_common(2)), "%.0f" % d["think"]))
+        out += ["## Stages", "", table(rows, ["stage", "times", "avg s", "deaths", "time spent on", "hurt most by",
+                                             "slowest tick ms"]), ""]
 
     # --- stage exit
     gates = Counter(e.get("why", "?") for r in runs for e in r["events"] if e["t"] == "gate")
@@ -138,8 +176,9 @@ def report(runs):
     casts = [e for r in runs for e in r["events"] if e["t"] == "cast"]
     out += ["## Stack & Burst", ""]
     pulls = stack.get("pull", 0)
-    out.append("- gathers: %d · done %s · gave up %s · aborted %s" % (
-        pulls, pct(stack.get("done", 0), pulls), pct(stack.get("gave_up", 0), pulls), pct(stack.get("aborted", 0), pulls)))
+    out.append("- gathers: %d · cast %s · timed out %s · gave up %s · aborted %s" % (
+        pulls, pct(stack.get("done", 0), pulls), pct(stack.get("timeout", 0), pulls), pct(stack.get("gave_up", 0), pulls),
+        pct(stack.get("aborted", 0), pulls)))
     if casts:
         by_spell = defaultdict(list)
         for c in casts:
@@ -148,13 +187,21 @@ def report(runs):
         out.append(table([(s, len(h), "%.1f" % (sum(h) / len(h)), sum(1 for x in h if x <= 2))
                           for s, h in sorted(by_spell.items(), key=lambda kv: -len(kv[1]))],
                          ["ultimate / big AoE", "casts", "avg caught", "casts on 2 or fewer"]))
+    fails = [e for r in runs for e in r["events"] if e["t"] == "cast_fail"]
+    if fails:
+        out.append("")
+        out.append(table([(k, v) for k, v in top(Counter("%s -> %s" % (e.get("spell", "?"), e.get("target") or e.get("kind", "?"))
+                                                          for e in fails))], ["cast that never went off", "times"]))
     out.append("")
 
     # --- problems
     stuck = Counter("%s (%s)" % (e.get("task", "?"), e.get("enc", "?")) for r in runs for e in r["events"] if e["t"] == "stuck")
     flaps = Counter("%s <-> %s" % tuple(sorted((str(e.get("a")), str(e.get("b"))))) for r in runs for e in r["events"] if e["t"] == "flap")
     errors = Counter(str(e.get("msg", "?"))[:120] for r in runs for e in r["events"] if e["t"] == "error")
-    thinkers = Counter(e.get("modifier", "?") for r in runs for e in r["events"] if e["t"] == "thinker")
+    thinkers = Counter("%s (r %s, %ss, by %s)" % (e.get("modifier", "?"), e.get("radius", "?"),
+                                                  round(e["duration"], 1) if isinstance(e.get("duration"), (int, float)) else "?",
+                                                  e.get("caster", "?"))
+                       for r in runs for e in r["events"] if e["t"] == "thinker")
     out += ["## Problems", ""]
     for title, c, head in (("Stuck (watchdog)", stuck, "task (stage)"), ("Flapping", flaps, "pair"),
                            ("Errors", errors, "message"), ("Unknown enemy thinkers (hazard candidates)", thinkers, "modifier")):
@@ -168,6 +215,15 @@ def report(runs):
     buys = Counter(str(e.get("item", "?")) for r in runs for e in r["events"] if e["t"] == "buy" and not e.get("partial"))
     picks = Counter("%s #%s" % (e.get("npc", "?"), e.get("pick", "?")) for r in runs for e in r["events"] if e["t"] == "npc_pick")
     out += ["## Shop and NPCs", "", table(top(buys, 15), ["bought", "times"]), "", table(top(picks, 10), ["NPC option", "times"]), ""]
+    offers = [e for r in runs for e in r["events"] if e["t"] == "npc_offer"]
+    if offers:
+        rows = []
+        for e in offers[-25:]:
+            opts = e.get("options") or []
+            taken = next((o.get("text", "") for o in opts if o.get("i") == e.get("pick")), "?")
+            rows.append((str(e.get("npc", "?")).replace("npc_dota_dark_carnival_funhouse_event_npc_", ""), taken,
+                         " · ".join(o.get("text", "") for o in opts if o.get("i") != e.get("pick"))[:120]))
+        out += [table(rows, ["NPC", "taken", "passed over"]), ""]
 
     # --- prediction (the last report of each run)
     pred = defaultdict(list)
